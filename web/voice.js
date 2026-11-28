@@ -101,8 +101,21 @@
   window.addEventListener('pagehide',()=>{
     release();if(id)fetch('/api/voice/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id}),keepalive:true}).catch(()=>{});
   });
-  fetch('/api/voice/status',{cache:'no-store'}).then(r=>r.json()).then(r=>{
-    supported=r.available&&!!navigator.mediaDevices?.getUserMedia&&!!window.AudioWorkletNode;
-    setState('idle');
-  }).catch(()=>{});
+  let availabilityRequest=0;
+  async function refreshVoiceAvailability(){
+    if(state!=='idle')return;
+    const request=++availabilityRequest;
+    try{
+      const response=await fetch('/api/voice/status',{cache:'no-store'});
+      if(!response.ok)return;
+      const r=await response.json();
+      if(request!==availabilityRequest||state!=='idle')return;
+      const next=!!(r.available&&navigator.mediaDevices?.getUserMedia&&window.AudioWorkletNode);
+      if(next!==supported){supported=next;setState('idle');}
+    }catch(_){}
+  }
+  mic.disabled=true;
+  refreshVoiceAvailability();
+  window.addEventListener('focus',refreshVoiceAvailability);
+  setInterval(refreshVoiceAvailability,10000);
 })();

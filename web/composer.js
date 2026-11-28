@@ -92,7 +92,8 @@ async function mediaPart(file) {
 const reasoningControl=form.querySelector('.reasoning-control');
 const reasoningToggle=reasoningControl.querySelector('.reasoning-toggle');
 const reasoningMenu=reasoningControl.querySelector('.reasoning-menu');
-let reasoningCaps={native:[],supported:null,unlimited_default:true,model:null};
+let reasoningCaps={native:[],supported:null,vision:null,audio:null,unlimited_default:true,model:null,revision:null};
+let modelSyncPending=true,reasoningRequest=0;
 let reasoningLevel='default';
 let reasoningModel=null;
 try{reasoningLevel=sessionStorage.getItem('quantru.reasoning')||'default';reasoningModel=sessionStorage.getItem('quantru.reasoningModel');}catch(_){}
@@ -107,15 +108,18 @@ function setReasoning(level){
   updateReasoning();closeReasoning();
 }
 function updateReasoning(){
-  reasoningControl.hidden=reasoningCaps.supported===false;
-  reasoningToggle.disabled=busy;
+  reasoningControl.hidden=reasoningCaps.supported===false||modelUnconfigured;
+  reasoningToggle.disabled=busy||modelSyncPending;
   reasoningToggle.classList.toggle('active',reasoningLevel!=='off'&&reasoningLevel!=='default');
-  reasoningToggle.title='Reasoning: '+reasoningLabel(reasoningLevel);
+  reasoningToggle.title=modelSyncPending?'Checking model capabilities…':reasoningCaps.supported===null?'Reasoning: not verified yet':('Reasoning: '+reasoningLabel(reasoningLevel));
   reasoningToggle.setAttribute('aria-label',reasoningToggle.title);
-  if(busy||reasoningControl.hidden)closeReasoning();
+  if(busy||modelSyncPending||reasoningControl.hidden)closeReasoning();
 }
 function renderReasoningMenu(){
   reasoningMenu.replaceChildren();
+  if(reasoningCaps.supported===null){
+    const note=document.createElement('small');note.textContent='Compatibility not verified until model loads.';reasoningMenu.append(note);
+  }
   for(const level of reasoningOptions()){
     const item=document.createElement('button');item.type='button';item.setAttribute('role','menuitemradio');
     item.setAttribute('aria-checked',String(level===reasoningLevel));
@@ -131,16 +135,19 @@ reasoningToggle.onclick=()=>{if(!reasoningMenu.hidden){closeReasoning();return;}
 document.addEventListener('pointerdown',e=>{if(!reasoningControl.contains(e.target))closeReasoning();});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!reasoningMenu.hidden){closeReasoning();reasoningToggle.focus();e.stopPropagation();}});
 async function refreshReasoning(){
+  const request=++reasoningRequest;
   try{
     const r=await fetch('/api/reasoning',{cache:'no-store'});if(!r.ok)return;
     const c=await r.json();
+    if(request!==reasoningRequest)return false;
     const changed=JSON.stringify(c)!==JSON.stringify(reasoningCaps);
     if(reasoningModel&&reasoningModel!==c.model)reasoningLevel='default';
     reasoningModel=c.model;reasoningCaps=c;
-    if(!reasoningOptions().includes(reasoningLevel))reasoningLevel='default';
+    if(c.supported===false||!reasoningOptions().includes(reasoningLevel))reasoningLevel='default';
     if(changed){try{sessionStorage.setItem('quantru.reasoning',reasoningLevel);sessionStorage.setItem('quantru.reasoningModel',reasoningModel);}catch(_){}if(!reasoningMenu.hidden)renderReasoningMenu();}
     updateReasoning();
-  }catch(_){}
+    return true;
+  }catch(_){return false;}
 }
 // Only the phone/tablet browser uses a bounded conversation viewport.
 const mobileChatLayout=mobileClient&&(navigator.maxTouchPoints>0||window.matchMedia('(any-pointer: coarse)').matches);
@@ -224,7 +231,7 @@ function update() {
     send.title = busy ? 'Stop generating' : 'Send';
     send.setAttribute('aria-label', send.title);
   }
-  send.disabled = busy ? !!stopping : ((!input.value.trim() && !selectedFiles.length) || !ready || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active'));
+  send.disabled = busy ? !!stopping : ((!input.value.trim() && !selectedFiles.length) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active'));
   updateActions();
   historyControls();
   updateImageHint();
@@ -323,7 +330,69 @@ shellHint.onclick=()=>{
   input.value=input.value.replace(shellPartial,'').trimEnd();
   setShellTool(true);input.focus();update();
 };
-input.addEventListener('input',()=>{consumeImageTag();consumeShellTag();update();});
+// Undo/redo belongs only to the unsent composer draft. Keep it independent
+// of WebKit's platform key bindings and of chat/tool state.
+const draftUndo=[],draftRedo=[];
+let draftBefore=null,draftGroup=null,draftLast=null;
+function draftSnapshot(){
+  return {text:input.value,start:input.selectionStart,end:input.selectionEnd,direction:input.selectionDirection};
+}
+function resetDraftUndo(){
+  draftUndo.length=0;draftRedo.length=0;
+  draftBefore=null;draftGroup=null;draftLast=draftSnapshot();
+}
+function draftRestore(state){
+  input.value=state.text;
+  input.setSelectionRange(state.start,state.end,state.direction||'none');
+  draftLast=draftSnapshot();draftBefore=null;draftGroup=null;
+  update();
+}
+function draftHistory(redo){
+  // A programmatic text replacement is a separate editing boundary.
+  if(draftLast&&draftLast.text!==input.value)resetDraftUndo();
+  const from=redo?draftRedo:draftUndo,to=redo?draftUndo:draftRedo;
+  if(!from.length)return;
+  to.push(draftSnapshot());
+  draftRestore(from.pop());
+}
+resetDraftUndo();
+input.addEventListener('beforeinput',e=>{
+  if(e.inputType==='historyUndo'||e.inputType==='historyRedo'){
+    if(e.cancelable){e.preventDefault();draftHistory(e.inputType==='historyRedo');}
+    return;
+  }
+  if(draftLast.text!==input.value)resetDraftUndo();
+  draftBefore=draftSnapshot();
+});
+input.addEventListener('input',e=>{
+  const before=draftBefore||draftLast;
+  const after=draftSnapshot();
+  draftBefore=null;
+  consumeImageTag();consumeShellTag();
+  // Tool activation and external text mutations keep their original behavior.
+  if(input.value!==after.text||!e.isTrusted&&e.inputType===undefined){
+    resetDraftUndo();update();return;
+  }
+  if(before.text!==after.text){
+    const type=e.inputType||'',now=performance.now();
+    const groupable=['insertText','deleteContentBackward','deleteContentForward'].includes(type);
+    const contiguous=draftGroup&&draftGroup.type===type&&now-draftGroup.time<750
+      &&before.start===before.end&&before.start===draftGroup.end;
+    if(!groupable||!contiguous){
+      draftUndo.push(before);
+      if(draftUndo.length>100)draftUndo.shift();
+    }
+    draftRedo.length=0;
+    draftGroup=groupable&&before.start===before.end&&after.start===after.end
+      ?{type,time:now,end:after.end}:null;
+  }
+  draftLast=draftSnapshot();update();
+});
+input.addEventListener('keydown',e=>{
+  if(e.isComposing||e.altKey||e.metaKey||!e.ctrlKey||e.key.toLowerCase()!=='z')return;
+  e.preventDefault();e.stopPropagation();
+  draftHistory(e.shiftKey);
+});
 form.querySelector('.add').addEventListener('click', () => files.click());
 files.addEventListener('change', () => {
   const accepted=Array.from(files.files).filter(f=>f.type.startsWith('image/')||f.type.startsWith('audio/')||/\.(wav|mp3|flac|ogg|m4a)$/i.test(f.name)||isDocument(f));
@@ -349,6 +418,16 @@ input.addEventListener('keydown', e => {
     e.preventDefault();
     if (!busy && !send.disabled) form.requestSubmit();
   }
+});
+// Slash and semicolon are focus shortcuts only outside editable controls.
+document.addEventListener('keydown',e=>{
+  if(e.defaultPrevented||e.isComposing||e.repeat||e.ctrlKey||e.altKey||e.metaKey||!['/',';'].includes(e.key))return;
+  const target=e.target;
+  if(target instanceof Element&&(target.isContentEditable||target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"]),iframe,[role="textbox"]')))return;
+  if(document.querySelector('dialog[open],.chat-menu,.reasoning-menu:not([hidden])')||document.body.classList.contains('panel-open'))return;
+  if(input.disabled||input.readOnly)return;
+  input.focus({preventScroll:true});
+  if(document.activeElement===input)e.preventDefault();
 });
 const messages = document.querySelector('.messages');
 const chatScroll=mobileChatLayout?messages:document.scrollingElement;
@@ -648,13 +727,28 @@ function bubble(role, value) {
 }
 // Local voice status owns the notice while recording or transcribing.
 let healthTimer=null, healthInFlight=false, healthRevision=0, healthRefreshPending=false;
+function refreshModelAfterSettings(){
+  ++reasoningRequest;
+  ++healthRevision;
+  modelSyncPending=true;ready=false;
+  reasoningCaps={native:[],supported:null,vision:null,audio:null,unlimited_default:true,model:null,revision:null};
+  clearTimeout(healthTimer);
+  renderIdleStatus();update();
+  if(!healthInFlight)health();
+}
+function incompatibleAttachments(){
+  const imageReference=imageToolAvailable&&imageToolEnabled&&!shellEnabled;
+  if(reasoningCaps.vision===false&&!imageReference&&selectedFiles.some(f=>f.type.startsWith('image/')))return 'This model does not support image input. Remove the image or enable @image.';
+  if(reasoningCaps.audio===false&&selectedFiles.some(f=>!isDocument(f)&&!f.type.startsWith('image/')))return 'This model does not support audio input. Remove the audio attachment.';
+  return '';
+}
 function renderIdleStatus(){
   if(busy)return; // The active generation owns its own status.
   status.textContent=document.body.classList.contains('voice-active')||healthRefreshPending?''
     :remotePending?'Generation in progress…'
     :serverInUse?'Quantru is busy…'
     :modelUnconfigured?(modelFilesMissing?'Model files unavailable. Update their paths in llama.cpp settings.':'Choose a chat model in llama.cpp settings.')
-    :ready?'':'Loading model…';
+    :modelSyncPending?'Checking model capabilities…':ready?incompatibleAttachments():'Loading model…';
 }
 function refreshHealthAfterVoice(){
   healthRevision++;
@@ -676,6 +770,11 @@ async function health() {
     nextReady = response.ok && !nextUnconfigured;
     nextSleeping = nextReady && healthData.status === 'sleeping';
     nextInUse=healthData.status==='busy';
+    if(revision===healthRevision&&(nextReady||nextUnconfigured)){
+      const verified=await refreshReasoning();
+      if(revision===healthRevision&&verified)modelSyncPending=false;
+      else if(modelSyncPending)nextReady=false;
+    }
     // Compatibility with an older server during a running image request.
     if(!nextReady&&!healthData.status&&!mobileClient){
       const imageState=await fetch('/api/image/settings',{cache:'no-store'}).then(r=>r.json()).catch(()=>({}));
@@ -693,7 +792,7 @@ async function health() {
       healthTimer=setTimeout(health,1500);
       renderIdleStatus();
       update();
-      if(ready)refreshReasoning();
+      // Capabilities are synchronized before exposing the ready state.
     }
   }
 }
@@ -702,12 +801,15 @@ form.addEventListener('submit', async e => {
   if (busy) { if (e.submitter === send) stopGeneration(); return; }
   consumeImageTag();consumeShellTag();
   const text = input.value.trim();
-  if ((!text && !selectedFiles.length) || !ready || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active')) return;
+  const incompatibility=incompatibleAttachments();
+  if(incompatibility){status.textContent=incompatibility;return;}
+  if ((!text && !selectedFiles.length) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active')) return;
   const turn = {text,files:selectedFiles.slice(),content:null,answer:''};
   cancelEdit();
   turns.push(turn);
   selectedFiles = [];
   input.value = '';
+  resetDraftUndo();
   renderAttachments();
   await generate(turn, true);
 });
@@ -774,7 +876,7 @@ async function generate(turn, addUser) {
     request.signal.throwIfAborted();
     const r = await fetch('/v1/chat/completions',{
       method:'POST', signal:request.signal, headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({archive:{chat:chatId,seq:turn.seq},stream:true,generation_id:turn.generationId,image_tool:allowImageTool,shell_tool:allowShell,shell_request_id:activeShellId,reasoning_level:reasoningLevel})
+      body:JSON.stringify({archive:{chat:chatId,seq:turn.seq},stream:true,generation_id:turn.generationId,image_tool:allowImageTool,shell_tool:allowShell,shell_request_id:activeShellId,reasoning_level:reasoningCaps.supported===false?'default':reasoningLevel,model_revision:reasoningCaps.revision})
     });
     if (!r.ok) throw new Error((await r.json()).error?.message || 'Request failed');
     status.textContent = '';

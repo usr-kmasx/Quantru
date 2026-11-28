@@ -353,6 +353,8 @@ class Handler(SimpleHTTPRequestHandler):
                 self.live_chat=live_chat
             image_permission=payload.pop('image_tool',None)
             effort=payload.pop('reasoning_level',None)
+            client_revision=payload.pop('model_revision',None)
+            if client_revision is not None and client_revision!=reasoning.revision(current_config):effort='default'
             allow_shell=payload.pop('shell_tool',False)
             requested_id=payload.pop('shell_request_id',None)
             if not self.is_desktop():

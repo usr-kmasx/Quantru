@@ -267,6 +267,7 @@
       if(!response.ok)throw Error(data.error||'Unable to apply settings');
       info=data;fill(info.config);
       if(isImage)await refreshImageTool();
+      else refreshModelAfterSettings();
       status.textContent='Settings saved.';
     }catch(error){status.textContent=error.message;}
     finally{

@@ -132,7 +132,7 @@ function beginChatRename(row,chat){
 function rememberChat(){try{localStorage.setItem('quantru.activeChat',chatId);}catch(_){}}
 function resetChat(){
   cancelEdit();cancelFollow();turns.length=0;messages.replaceChildren();
-  selectedFiles=[];input.value='';renderAttachments();form.classList.remove('expanded');
+  selectedFiles=[];input.value='';resetDraftUndo();renderAttachments();form.classList.remove('expanded');
   chatId=newChatUUID();nextSeq=1;olderAvailable=false;followLatest=true;
   chatRevision=viewRevision=liveVersion=null;remotePending=false;
   try{localStorage.removeItem('quantru.activeChat');}catch(_){}

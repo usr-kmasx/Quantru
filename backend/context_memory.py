@@ -49,12 +49,14 @@ class Engine:
                                    headers={'Content-Type':'application/json'})
         with urllib.request.urlopen(req,timeout=timeout) as r:
             return json.load(r)
-    def has_vision(self):
+    def modalities(self):
         try:
             with urllib.request.urlopen(self.base+'/props',timeout=3) as r:
-                return json.load(r).get('modalities',{}).get('vision') is True
+                return json.load(r).get('modalities') or {}
         except (OSError,ValueError,TypeError,AttributeError):
-            return False
+            return {}
+    def has_vision(self):
+        return self.modalities().get('vision') is True
     def tokens(self,text):
         return len(self.post('/tokenize',{'content':text,'add_special':False,'parse_special':True})['tokens'])
     def count(self,messages,tools=None):
@@ -212,12 +214,22 @@ def filter_images(value,vision,allow_reference=False,current=False):
     result.append({'type':'text','text':'[Image attachment retained in history but not visible to this text-only chat model'+('; available as a generation reference' if allow_reference else '')+'.]'})
     return result
 
+def filter_audio(value,audio,current=False):
+    if audio is not False or not isinstance(value,list):return value
+    if not any(p.get('type')=='input_audio' for p in value):return value
+    if current:raise ValueError('The current model does not support audio input.')
+    result=[p for p in value if p.get('type')!='input_audio']
+    result.append({'type':'text','text':'[Audio attachment retained in history but not supported by this chat model.]'})
+    return result
+
 def build(chat,seq,config,port,kwargs=None,allow_image_reference=False):
     chat=archive.ident(chat);seq=archive.seqnum(seq)
     context=config['context']
     engine=Engine(port,kwargs)
-    vision=engine.has_vision()
-    current=filter_images(documents.model_content(archive.content(chat,seq)),vision,allow_image_reference,True)
+    modalities=engine.modalities()
+    vision=modalities.get('vision') is True
+    audio=modalities.get('audio')
+    current=filter_audio(filter_images(documents.model_content(archive.content(chat,seq)),vision,allow_image_reference,True),audio,True)
     current_text=current if isinstance(current,str) else ' '.join(p.get('text','') for p in current)
     latest={'role':'user','content':current}
     reserve=min(max(128,context//4),context//2)
@@ -314,7 +326,7 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False):
             attachments=json.loads(row['files'])
             # Check the estimated media budget before reading the original.
             if used+cost+2048*len(attachments)<=budget:
-                original=filter_images(documents.model_content(archive.content(chat,row['seq'])),vision,allow_image_reference)
+                original=filter_audio(filter_images(documents.model_content(archive.content(chat,row['seq'])),vision,allow_image_reference),audio)
                 if isinstance(original,list) and media_count(original):
                     candidate=pair(row,original)
                     candidate_cost=turn_cost(engine,candidate)
