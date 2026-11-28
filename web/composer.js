@@ -413,7 +413,13 @@ expandEditor.addEventListener('click', () => {
   update();
   input.focus({preventScroll:true});
 });
+// Accept only an unambiguous visible tool suggestion; otherwise Tab navigates.
 input.addEventListener('keydown', e => {
+  if(e.key==='Tab'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.isComposing&&!e.defaultPrevented
+    &&input.selectionStart===input.value.length&&input.selectionEnd===input.value.length){
+    const hints=[imageHint,shellHint].filter(h=>!h.hidden&&!h.disabled);
+    if(hints.length===1){e.preventDefault();hints[0].click();return;}
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     if (!busy && !send.disabled) form.requestSubmit();

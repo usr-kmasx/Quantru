@@ -17,7 +17,16 @@
   }
   let lastFocused=null;
   function moveFocus(reverse){
-    const root=scope(),items=candidates(root);
+    const root=scope();
+    // GTK captures Tab before the page receives it. Accept the same visible
+    // composer suggestion here, using its existing click handler.
+    const editor=document.querySelector('.composer textarea');
+    if(!reverse&&root===document.body&&editor&&document.activeElement===editor
+      &&editor.selectionStart===editor.value.length&&editor.selectionEnd===editor.value.length){
+      const hints=[...document.querySelectorAll('.image-tool-hint')].filter(h=>!h.hidden&&!h.disabled&&h.getClientRects().length);
+      if(hints.length===1){hints[0].click();return true;}
+    }
+    const items=candidates(root);
     if(!items.length)return false;
     const active=document.activeElement,index=items.indexOf(active);
     const direction=reverse?-1:1;
