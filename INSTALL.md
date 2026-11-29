@@ -45,3 +45,15 @@ StatusNotifierItem icons; Quantru does not install desktop extensions.
 
 Closing the window hides Quantru in the tray when registered. Quit Quantru
 exits the application; without a working tray, closing the window exits normally.
+
+## Uninstalling
+
+Close Quantru and its server, then run `./uninstall.sh` from the checkout
+or the installed app directory. The script asks for confirmation before
+removing the installation, its history, settings, models stored inside it,
+WebKit data and cache, and the desktop launcher and icon. Pass `--yes`
+to confirm in a non-interactive session.
+
+Use the installation's `XDG_DATA_HOME` and the app's `XDG_CACHE_HOME`
+if you set custom paths. Models stored outside the installation directory
+and system packages are preserved.
