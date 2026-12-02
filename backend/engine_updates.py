@@ -40,7 +40,7 @@ def run(path,args,timeout=25):
     env={**os.environ,'LD_LIBRARY_PATH':str(path.parent),'GGML_VK_VISIBLE_DEVICES':'0'}
     p=subprocess.run([str(path),*args],cwd=path.parent,env=env,stdout=subprocess.PIPE,
                      stderr=subprocess.STDOUT,text=True,timeout=timeout)
-    if p.returncode:raise RuntimeError(f'{path.name} {args}: {p.stdout[-800:]}')
+    if p.returncode:raise RuntimeError(f'{path.name} {args} (exit {p.returncode}): {p.stdout[-800:]}')
     return p.stdout
 def version(kind, folder=None):
     _,active,binary=SPECS[kind]
@@ -80,7 +80,7 @@ def release(kind):
             match=re.fullmatch(r'v(\d+\.\d+\.\d+)',tag)
             if not match:continue
             key=tuple(map(int,match[1].split('.')))
-            assets=[a for a in rel['assets'] if a['name']==f'audio-{tag}-bin-ubuntu-x64-vulkan.tar.gz']
+            assets=[a for a in rel['assets'] if a['name']==f'audio-{tag}-bin-ubuntu-x64-vulkan-portable.tar.gz']
         if assets:candidates.append((key,tag,assets[0]))
     if not candidates:raise RuntimeError('No compatible official Vulkan release found')
     return max(candidates,key=lambda x:x[0])
