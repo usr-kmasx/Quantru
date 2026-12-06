@@ -18,6 +18,55 @@ function stopGeneration() {
 const files = document.querySelector('#files');
 const attachments = document.querySelector('.attachments');
 let selectedFiles = [];
+let htmlEditTarget = null;
+const htmlEditChip = document.createElement('span');
+htmlEditChip.className = 'attachment-preview';
+const htmlEditLabel = document.createElement('span');
+htmlEditLabel.textContent = 'Editing HTML';
+const htmlEditCancel = document.createElement('button');
+htmlEditCancel.type = 'button';
+htmlEditCancel.className = 'attachment-remove';
+htmlEditCancel.textContent = '×';
+htmlEditCancel.title = 'Cancel HTML editing';
+htmlEditCancel.setAttribute('aria-label', htmlEditCancel.title);
+htmlEditChip.append(htmlEditLabel,htmlEditCancel);
+htmlEditCancel.onclick = () => {
+  setHtmlEditTarget(null);
+  input.focus();
+  update();
+};
+function setHtmlEditTarget(target) {
+  htmlEditTarget = target?.block_id ? target : null;
+  if (htmlEditTarget) {
+    htmlEditChip.title = 'HTML from response '+target.block_id.split(':')[0];
+    attachments.prepend(htmlEditChip);
+  } else htmlEditChip.remove();
+}
+function canSelectHtmlEdit() {
+  return (ready || busy || remotePending) && !historyBusy && historyReady && !document.body.classList.contains('voice-active');
+}
+function startHtmlEdit(target) {
+  if (!canSelectHtmlEdit()) return;
+  cancelEdit();
+  setHtmlEditTarget(target);
+  input.focus();
+  update();
+}
+function canStartHtmlRepair() {
+  return !busy && !remotePending && ready && !modelSyncPending && !historyBusy && historyReady &&
+    !document.body.classList.contains('voice-active');
+}
+function startHtmlRepair(id, seq, generationId) {
+  if (id !== chatId || !canStartHtmlRepair()) return;
+  document.querySelector('.html-preview').close();
+  cancelEdit();
+  const turn = {
+    text:'Repair HTML validation errors', files:[], content:null, answer:'',
+    html_edit:true, htmlTarget:{repair:seq,generation_id:generationId}
+  };
+  turns.push(turn);
+  generate(turn,true);
+}
 const viewer = document.querySelector('.image-viewer');
 const viewerImage = viewer.querySelector('img');
 let viewerURL = null;
@@ -40,6 +89,7 @@ function renderAttachments() {
     URL.revokeObjectURL(img.dataset.previewUrl);
   }
   attachments.replaceChildren();
+  if(htmlEditTarget)attachments.append(htmlEditChip);
   selectedFiles.forEach((file, i) => {
     const item = document.createElement('div');
     item.className = 'attachment-preview' + (file.type.startsWith('image/') ? ' image-preview' : '');
@@ -231,7 +281,7 @@ function update() {
     send.title = busy ? 'Stop generating' : 'Send';
     send.setAttribute('aria-label', send.title);
   }
-  send.disabled = busy ? !!stopping : ((!input.value.trim() && !selectedFiles.length) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active'));
+  send.disabled = busy ? !!stopping : ((!input.value.trim() && (htmlEditTarget || !selectedFiles.length)) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active'));
   updateActions();
   historyControls();
   updateImageHint();
@@ -261,7 +311,7 @@ function setImageTool(enabled){
   updateImageHint();
 }
 function consumeImageTag(){
-  if(!imageToolAvailable||busy)return;
+  if(!imageToolAvailable||busy||htmlEditTarget)return;
   const text=input.value.replace(imageTag,'$1');
   if(text!==input.value){
     input.value=text.replace(/^ +/,'');
@@ -269,9 +319,9 @@ function consumeImageTag(){
   }
 }
 function updateImageHint(){
-  imageChip.hidden=!imageToolAvailable||!imageToolEnabled;
+  imageChip.hidden=!imageToolAvailable||!imageToolEnabled||!!htmlEditTarget;
   imageRemove.disabled=busy;
-  imageHint.hidden=!imageToolAvailable||busy||imageToolEnabled||!imagePartial.test(input.value);
+  imageHint.hidden=!imageToolAvailable||busy||imageToolEnabled||!!htmlEditTarget||!imagePartial.test(input.value);
 }
 imageRemove.onclick=()=>{setImageTool(false);input.focus();update();};
 imageHint.onclick=()=>{
@@ -316,14 +366,14 @@ function setShellTool(enabled){
   updateShellHint();
 }
 function consumeShellTag(){
-  if(busy)return;
+  if(busy||htmlEditTarget)return;
   const text=input.value.replace(shellTag,'$1');
   if(text!==input.value){input.value=text.replace(/^ +/,'');setShellTool(true);}
 }
 function updateShellHint(){
-  shellChip.hidden=!shellEnabled;
+  shellChip.hidden=!shellEnabled||!!htmlEditTarget;
   shellRemove.disabled=busy;
-  shellHint.hidden=busy||shellEnabled||!shellPartial.test(input.value);
+  shellHint.hidden=busy||shellEnabled||!!htmlEditTarget||!shellPartial.test(input.value);
 }
 shellRemove.onclick=()=>{setShellTool(false);input.focus();update();};
 shellHint.onclick=()=>{
@@ -608,7 +658,8 @@ function updateTokenStats(turn){
 function actionBar(turn, role) {
   const bar = document.createElement('div');
   bar.className = 'message-actions ' + role + '-actions';
-  const copy = actionButton('copy','Copy message', () => copyMessage(copy, role === 'user' ? turn.text : turn.answer));
+  const copy = actionButton('copy','Copy message', () => copyMessage(copy, role === 'user' ? turn.text :
+    turn.html_edit&&turn.timeline ? copyableHtmlEdit(turn.answer,turn.timeline) : turn.answer));
   if (role === 'user') {
     bar.append(copy, actionButton('edit','Edit and resend', () => beginEdit(turn)));
   } else {
@@ -626,7 +677,9 @@ function actionBar(turn, role) {
   return bar;
 }
 function updateActions() {
-  for (const button of messages.querySelectorAll('.action-edit,.action-retry')) button.disabled = busy || remotePending || !ready || historyBusy || !historyReady || document.body.classList.contains('voice-active');
+  for (const button of messages.querySelectorAll('.action-edit,.action-retry')) button.disabled = busy || remotePending || !canSelectHtmlEdit();
+  for (const button of messages.querySelectorAll('.edit-html-code')) button.disabled = !canSelectHtmlEdit();
+  document.querySelector('.preview-repair').disabled = !canStartHtmlRepair();
 }
 function beginEdit(turn) {
   if (busy || remotePending || !ready || historyBusy || document.body.classList.contains('voice-active')) return;
@@ -703,6 +756,7 @@ function confirmReplace(turn) {
 }
 function truncateAfter(turn, include = false) {
   const index = turns.indexOf(turn);
+  if(htmlEditTarget&&Number(htmlEditTarget.block_id.split(':')[0])>=turn.seq)setHtmlEditTarget(null);
   const removed = turns.splice(index + (include ? 0 : 1));
   for (const t of removed) {
     for (const node of [t.userBubble,t.userActions,t.reply,t.replyActions]) node?.remove();
@@ -733,7 +787,7 @@ function bubble(role, value) {
 }
 // Local voice status owns the notice while recording or transcribing.
 let healthTimer=null, healthInFlight=false, healthRevision=0, healthRefreshPending=false;
-function refreshModelAfterSettings(){
+window.quantruRefreshReasoning=function(){
   ++reasoningRequest;
   ++healthRevision;
   modelSyncPending=true;ready=false;
@@ -741,10 +795,10 @@ function refreshModelAfterSettings(){
   clearTimeout(healthTimer);
   renderIdleStatus();update();
   if(!healthInFlight)health();
-}
+};
 function incompatibleAttachments(){
-  const imageReference=imageToolAvailable&&imageToolEnabled&&!shellEnabled;
-  if(reasoningCaps.vision===false&&!imageReference&&selectedFiles.some(f=>f.type.startsWith('image/')))return 'This model does not support image input. Remove the image or enable @image.';
+  const imageReference=!htmlEditTarget&&imageToolAvailable&&imageToolEnabled&&!shellEnabled;
+  if(reasoningCaps.vision===false&&!imageReference&&selectedFiles.some(f=>f.type.startsWith('image/')))return htmlEditTarget?'This model does not support image input. Remove the image to edit HTML.':'This model does not support image input. Remove the image or enable @image.';
   if(reasoningCaps.audio===false&&selectedFiles.some(f=>!isDocument(f)&&!f.type.startsWith('image/')))return 'This model does not support audio input. Remove the audio attachment.';
   return '';
 }
@@ -776,7 +830,9 @@ async function health() {
     nextReady = response.ok && !nextUnconfigured;
     nextSleeping = nextReady && healthData.status === 'sleeping';
     nextInUse=healthData.status==='busy';
-    if(revision===healthRevision&&(nextReady||nextUnconfigured)){
+    const modelRevision=response.headers.get('X-Quantru-Model-Revision');
+    if(modelRevision && modelRevision!==reasoningCaps.revision)modelSyncPending=true;
+    if(revision===healthRevision&&modelSyncPending&&(nextReady||nextUnconfigured)){
       const verified=await refreshReasoning();
       if(revision===healthRevision&&verified)modelSyncPending=false;
       else if(modelSyncPending)nextReady=false;
@@ -809,8 +865,9 @@ form.addEventListener('submit', async e => {
   const text = input.value.trim();
   const incompatibility=incompatibleAttachments();
   if(incompatibility){status.textContent=incompatibility;return;}
-  if ((!text && !selectedFiles.length) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active')) return;
-  const turn = {text,files:selectedFiles.slice(),content:null,answer:''};
+  if ((!text && (htmlEditTarget || !selectedFiles.length)) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active')) return;
+  const turn = {text,files:selectedFiles.slice(),content:null,answer:'',html_edit:!!htmlEditTarget,htmlTarget:htmlEditTarget};
+  setHtmlEditTarget(null);
   cancelEdit();
   turns.push(turn);
   selectedFiles = [];
@@ -826,8 +883,8 @@ async function generate(turn, addUser) {
   turn.firstMetricsAt=null;
   turn.lastMetricsPaint=null;
   turn.metricsRunning=true;
-  const allowShell=shellEnabled;
-  const allowImageTool=!allowShell&&imageToolAvailable&&imageToolEnabled;
+  const allowShell=!turn.html_edit&&shellEnabled;
+  const allowImageTool=!turn.html_edit&&!allowShell&&imageToolAvailable&&imageToolEnabled;
   busy = true;
   const request = new AbortController();
   activeRequest = request;
@@ -879,6 +936,7 @@ async function generate(turn, addUser) {
     if (turn.content === null) turn.content = turn.saved ? await restoredContent(turn) : pending.length ? [...(text ? [{type:'text',text}] : []), ...await Promise.all(pending.map(mediaPart))] : text;
     await saveStart(turn);
     persisted=true;
+    delete turn.htmlTarget;
     request.signal.throwIfAborted();
     const r = await fetch('/v1/chat/completions',{
       method:'POST', signal:request.signal, headers:{'Content-Type':'application/json'},
@@ -909,6 +967,7 @@ async function generate(turn, addUser) {
           else if(event.type==='end')status.textContent='';
         }
         if(chunk.image_status)status.textContent=chunk.image_status;
+        if(typeof chunk.html_edit_status==='string')status.textContent=chunk.html_edit_status;
         turn.generated_image=record.generated_image;
         renderResponseTimeline(turn,record,true);
         const error=chunk.shell_error||chunk.image_error||chunk.error;
@@ -923,9 +982,9 @@ async function generate(turn, addUser) {
     finishResponseRecord(record,outcome,error.message);
     renderResponseTimeline(turn,record,false);
   } finally {
-    turn.answer=record.answer;turn.thinking=record.thinking;
+    turn.answer=record.answer;turn.thinking=record.thinking;turn.timeline=record.timeline;
     if(!persisted){
-      if(addUser){input.value=[text,input.value].filter(Boolean).join('\n');selectedFiles=[...pending,...selectedFiles];renderAttachments();}
+      if(addUser&&!turn.htmlTarget?.repair){input.value=[text,input.value].filter(Boolean).join('\n');selectedFiles=[...pending,...selectedFiles];setHtmlEditTarget(turn.htmlTarget);renderAttachments();}
       viewRevision=null;
       for(const n of [turn.userBubble,turn.userActions,turn.reply,turn.replyActions])n?.remove();
       const index=turns.indexOf(turn);if(index>=0)turns.splice(index,1);
@@ -944,6 +1003,10 @@ async function generate(turn, addUser) {
     update();
     followLatest = keepFollowing;
     if(keepFollowing)scheduleFollow();
+    if(turn.html_edit && persisted) {
+      const diagnostic=record.timeline.find(item=>item.kind==='error'&&item.html_edit);
+      if(diagnostic)showHtmlEditDiagnostic(turn,diagnostic);
+    }
   }
 }
 const composerSizeObserver=new ResizeObserver(resizeComposer);

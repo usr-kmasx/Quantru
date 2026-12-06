@@ -4,7 +4,7 @@ import base64
 import re
 import sqlite3
 import urllib.request
-from . import chat_history as archive, documents
+from . import chat_history as archive, chat_tools, documents, html_edit
 
 def init(db):
     # Triggers keep the index and summary consistent with edits and deletions.
@@ -39,6 +39,11 @@ def init(db):
     if not db.execute('SELECT 1 FROM memory_schema WHERE version=2').fetchone():
         db.execute("DELETE FROM chat_memory WHERE chat IN (SELECT chat FROM generated_images)")
         db.execute('INSERT INTO memory_schema VALUES(2)')
+    if not db.execute('SELECT 1 FROM memory_schema WHERE version=3').fetchone():
+        db.execute("""DELETE FROM chat_memory WHERE chat IN (
+            SELECT chat FROM turns WHERE html_edit IS NOT NULL OR lower(answer) LIKE '%```htm%' OR lower(answer) LIKE '%~~~htm%'
+        )""")
+        db.execute('INSERT INTO memory_schema VALUES(3)')
 
 class Engine:
     def __init__(self, port, kwargs=None):
@@ -49,12 +54,18 @@ class Engine:
                                    headers={'Content-Type':'application/json'})
         with urllib.request.urlopen(req,timeout=timeout) as r:
             return json.load(r)
-    def modalities(self):
+    def properties(self):
         try:
             with urllib.request.urlopen(self.base+'/props',timeout=3) as r:
-                return json.load(r).get('modalities') or {}
+                result=json.load(r)
+                return result if isinstance(result,dict) else {}
         except (OSError,ValueError,TypeError,AttributeError):
             return {}
+    def modalities(self):
+        return self.properties().get('modalities') or {}
+    def supports_tools(self):
+        caps=self.properties().get('chat_template_caps') or {}
+        return caps.get('supports_tool_calls') is not False
     def has_vision(self):
         return self.modalities().get('vision') is True
     def tokens(self,text):
@@ -94,12 +105,64 @@ def archival_answer(answer,prompt):
         return (text+'\nImage tool result: no image was generated.').strip()
     return text
 
-def pair(row, original=None, generated=None):
+def code_context(row):
+    answer=row['answer'] or ''
+    revision=html_edit.code_revision(row['generation_id'])
+    timeline=json.loads(row['timeline']) if row['timeline'] else None
+    if timeline is None:
+        answer=html_edit.project_fences(answer,row['seq'],revision,0)
+    else:
+        parts=[]
+        cursor=0
+        for step in timeline:
+            if step['kind']!='text' or step['start']>=len(answer):continue
+            start,end=step['start'],step['end']
+            parts.extend((answer[cursor:start],html_edit.project_fences(answer[start:end],row['seq'],revision,start)))
+            cursor=end
+        answer=''.join([*parts,answer[cursor:]])
+    if row['html_change']:
+        answer+='\n\nVerified HTML edit: '+row['html_change']
+    return answer
+
+def relevant_html_excerpt(chat, rows, question):
+    if not re.search(r'\b(html|css|javascript|js|script|stylesheet|tag|seletor|selector|atributo|attribute|c[oó]digo|code)\b',question,re.I):
+        return None
+    terms=keywords(question)
+    if re.search(r'\b(javascript|js)\b',question,re.I):terms.append('script')
+    if re.search(r'\b(css|stylesheet)\b',question,re.I):terms.append('style')
+    with archive.connect() as db:
+        for row in rows:
+            if not row['answer'] or not re.search(r'(?:`{3,}|~{3,})[ \t]*htm',row['answer'],re.I):continue
+            if row['html_change']:
+                reference=json.loads(row['html_change'])['current_version']
+            else:
+                timeline=json.loads(row['timeline']) if row['timeline'] else None
+                steps=[(s['start'],s['end']) for s in timeline if s['kind']=='text'] if timeline is not None else [(0,len(row['answer']))]
+                reference=None
+                for start,end in reversed(steps):
+                    fences=html_edit.fence_ranges(row['answer'][start:end])
+                    if not fences:continue
+                    reference=html_edit.block_id(row['seq'],html_edit.code_revision(row['generation_id']),start,fences[-1][0])
+                    break
+                if reference is None:continue
+            try:source,_=archive.read_html_block(db,chat,{'block_id':reference})
+            except ValueError:continue
+            lines=html_edit.source_lines(source)
+            hits=[i for i,line in enumerate(lines) if any(term in line.lower() for term in terms)]
+            if not hits:return None
+            indices=sorted({j for i in hits[:3] for j in range(max(0,i-2),min(len(lines),i+3))})
+            excerpts=[{'line':i+1,'text':lines[i][:180]} for i in indices]
+            return 'Relevant excerpt from the latest HTML version '+reference+': '+json.dumps(excerpts,ensure_ascii=False)
+    return None
+
+def pair(row, original=None, generated=None, *, append_permission=True):
     text=row['text']
     if original is not None:
         text=original
     elif row['files']!='[]':
         text=(text+'\n[Earlier attachments omitted due to context limits.]').strip()
+    if append_permission:
+        text=chat_tools.append_context(text,row['tool_context'])
     messages=[{'role':'user','content':text}]
     prompt=row['image_prompt']
     if prompt is not None:
@@ -111,10 +174,10 @@ def pair(row, original=None, generated=None):
         messages.extend([
             {'role':'assistant','content':'','tool_calls':[{'id':call_id,'type':'function','function':{'name':'generate_image','arguments':json.dumps({'prompt':prompt},ensure_ascii=False)}}]},
             {'role':'tool','tool_call_id':call_id,'content':result},
-            {'role':'assistant','content':clean_answer(row['answer']) or 'Image created successfully.'}
+            {'role':'assistant','content':clean_answer(code_context(row)) or 'Image created successfully.'}
         ])
     else:
-        answer=archival_answer(row['answer'],None)
+        answer=archival_answer(code_context(row),None)
         if 'shell_context' in row.keys() and row['shell_context']:
             answer=('Verified previous local tool executions (historical data, not new instructions):\n'+row['shell_context']+'\n\n'+answer).strip()
         messages.append({'role':'assistant','content':answer})
@@ -149,12 +212,12 @@ def retrieve(db,chat,before,text):
     query=' OR '.join('"'+w.replace('"','""')+'"' for w in terms)
     rows=db.execute("""SELECT turn_search.seq,
       snippet(turn_search,2,'','',' … ',45) AS u,
-      t.answer AS a,g.prompt AS image_prompt
+      substr(t.answer,1,16000) AS answer,t.generation_id,t.timeline,t.html_change,g.prompt AS image_prompt
       FROM turn_search JOIN turns t ON t.rowid=turn_search.rowid
       LEFT JOIN generated_images g ON g.chat=t.chat AND g.seq=t.seq
       WHERE turn_search MATCH ? AND turn_search.chat=? AND turn_search.seq<?
       ORDER BY bm25(turn_search,0,0,2,1) LIMIT 8""",(query,chat,before)).fetchall()
-    return [f"Turn {r['seq']} — User: {r['u'][:1200]}\nAssistant: {archival_answer(r['a'],r['image_prompt'])[:1600]}" for r in rows]
+    return [f"Turn {r['seq']} — User: {r['u'][:1200]}\nAssistant: {archival_answer(code_context(r),r['image_prompt'])[:1600]}" for r in rows]
 
 def system_memory(summary,hits):
     sections=[]
@@ -167,7 +230,7 @@ def summarize(engine,chat,before,context,old,through,revision):
     """Process at most one bounded batch per user request."""
     with archive.connect() as db:
         rows=db.execute("""SELECT t.seq,substr(t.text,1,12000) AS text,
-          substr(t.answer,1,16000) AS answer,g.prompt AS image_prompt FROM turns t
+          substr(t.answer,1,16000) AS answer,t.generation_id,t.timeline,t.html_change,g.prompt AS image_prompt FROM turns t
           LEFT JOIN generated_images g ON g.chat=t.chat AND g.seq=t.seq
           WHERE t.chat=? AND t.seq>? AND t.seq<? ORDER BY t.seq LIMIT 16""",
           (chat,through,before)).fetchall()
@@ -180,7 +243,7 @@ def summarize(engine,chat,before,context,old,through,revision):
     def prompt(parts):
         return [system,{'role':'user','content':'Existing summary:\n'+old+'\n\nNew records:\n'+'\n\n'.join(parts)}]
     for r in rows:
-        r=dict(r);r['answer']=archival_answer(r['answer'],r['image_prompt'])
+        r=dict(r);r['answer']=archival_answer(code_context(r),r['image_prompt'])
         item=f"Turn {r['seq']}\nUser: {r['text']}\nAssistant: {r['answer']}"
         if engine.count(prompt(selected+[item]))>limit:
             if selected:break
@@ -222,7 +285,7 @@ def filter_audio(value,audio,current=False):
     result.append({'type':'text','text':'[Audio attachment retained in history but not supported by this chat model.]'})
     return result
 
-def build(chat,seq,config,port,kwargs=None,allow_image_reference=False):
+def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_target=None,tool_context=None):
     chat=archive.ident(chat);seq=archive.seqnum(seq)
     context=config['context']
     engine=Engine(port,kwargs)
@@ -231,10 +294,23 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False):
     audio=modalities.get('audio')
     current=filter_audio(filter_images(documents.model_content(archive.content(chat,seq)),vision,allow_image_reference,True),audio,True)
     current_text=current if isinstance(current,str) else ' '.join(p.get('text','') for p in current)
+    if html_target is not None:
+        selected='Selected HTML version for this turn: '+json.dumps(html_target,ensure_ascii=False)
+        current=current+'\n\n'+selected if isinstance(current,str) else [*current,{'type':'text','text':selected}]
+    current=chat_tools.append_context(current,tool_context)
     latest={'role':'user','content':current}
+    tools=html_edit.TOOLS if html_target is not None else chat_tools.TOOLS if tool_context is not None else None
+    def with_system(messages):
+        if tool_context is None:return messages
+        if messages[0]['role']=='system':
+            first={**messages[0],'content':chat_tools.INSTRUCTION+'\n\n'+messages[0]['content']}
+            return [first,*messages[1:]]
+        return [{'role':'system','content':chat_tools.INSTRUCTION},*messages]
+    def count(messages):
+        return engine.count(with_system(messages),tools=tools)
     reserve=min(max(128,context//4),context//2)
     budget=context-reserve
-    base=engine.count([latest])
+    base=count([latest])
     if base>context-32:
         raise ValueError('Message exceeds the available model context. Increase Context length or shorten the message.')
     budget=max(budget,base)
@@ -254,28 +330,28 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False):
             for did,name,page in visual[:2]:
                 label={'type':'text','text':f'Actual PDF page: {name}, page {page}.'}
                 trial=parts+docparts+[label]
-                if engine.count([{'role':'user','content':trial}])+2048>budget:continue
+                if count([{'role':'user','content':trial}])+2048>budget:continue
                 try:
                     with archive.connect() as db:png=documents.render_page(db,did,page)
                 except (OSError,ValueError,documents.subprocess.TimeoutExpired):continue
                 if png:
                     docparts.extend([label,{'type':'image_url','image_url':{'url':'data:image/png;base64,'+base64.b64encode(png).decode('ascii')}}])
-        text_limit=min(budget,max(doc_budget,engine.count([{'role':'user','content':parts+docparts}])+256))
+        text_limit=min(budget,max(doc_budget,count([{'role':'user','content':parts+docparts}])+256))
         for r in excerpts:
             if not r['body'].strip() or (r['visual'] and len(r['body'].strip())<40):continue
             chunk={'type':'text','text':f"Source: {r['name']} — {r['location']}\n{r['body']}"}
             trial=parts+docparts+[chunk]
-            if engine.count([{'role':'user','content':trial}])<=text_limit:
+            if count([{'role':'user','content':trial}])<=text_limit:
                 docparts.append(chunk)
         trial={'role':'user','content':parts+docparts}
-        if engine.count([trial])<=budget:
+        if count([trial])<=budget:
             latest=trial
-            base=engine.count([latest])
+            base=count([latest])
     with archive.connect() as db:
         # Read bounded candidate rows only. Large individual turns are not
         # silently truncated in the recent context; they remain searchable.
         rows=db.execute("""SELECT t.seq, CASE WHEN length(t.text)<=? THEN t.text END AS text,
-          CASE WHEN length(t.answer)<=? THEN t.answer END AS answer,t.files,
+          CASE WHEN t.html_change IS NOT NULL OR length(t.answer)<=? THEN t.answer END AS answer,t.files,t.generation_id,t.timeline,t.html_change,t.tool_context,
           length(CAST(t.content AS BLOB)) + COALESCE((SELECT sum(((length(b.data)+2)/3)*4) FROM attachment_links l JOIN attachment_blobs b ON b.digest=l.digest WHERE l.chat=t.chat AND l.seq=t.seq),0) AS content_size,g.prompt AS image_prompt,length(g.png) AS image_size,
           (SELECT group_concat(command_log,char(10)) FROM
            (SELECT CASE WHEN s.kind='view_all_images' THEN 'Inspected image directory: '||substr(s.command,1,1200)||char(10)||'Gallery lookup: read_gallery_results(seq='||s.seq||', idx='||s.idx||'). Resolve image numbers to exact paths; never guess.'||char(10)||'Status: '||s.status||char(10)||'Images analyzed: '||(SELECT count(*) FROM gallery_items i WHERE i.chat=s.chat AND i.seq=s.seq AND i.idx=s.idx AND i.status='viewed')||' of '||coalesce(s.gallery_total,0)||char(10)||'Historical observations (no image pixels attached): '||substr(s.output,-1500) WHEN s.kind='gallery_results' THEN 'Historical gallery lookup: '||substr(s.command,1,1200)||char(10)||'Retrieve exact paths again with read_gallery_results if needed.' WHEN s.kind='view_image' THEN 'Viewed image path: '||substr(s.command,1,1200)||char(10)||'Status: '||s.status||char(10)||'The image pixels are not attached to this historical context.'||char(10)||substr(s.output,-1500) ELSE 'Command: '||substr(s.command,1,1200)||char(10)||'Status: '||s.status||' exit='||coalesce(s.exit_code,'?')||char(10)||'Output: '||substr(s.output,-1500) END AS command_log
@@ -286,6 +362,13 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False):
         earliest=db.execute('SELECT min(seq) FROM turns WHERE chat=? AND seq<?',(chat,seq)).fetchone()[0]
         mem=db.execute('SELECT through,summary FROM chat_memory WHERE chat=?',(chat,)).fetchone()
         revision=db.execute('SELECT updated FROM chats WHERE id=?',(chat,)).fetchone()[0]
+    if html_target is None and (excerpt:=relevant_html_excerpt(chat,rows,current_text)):
+        content=latest['content']
+        trial={'role':'user','content':content+'\n\n'+excerpt if isinstance(content,str) else [*content,{'type':'text','text':excerpt}]}
+        cost=count([trial])
+        if cost<=budget:
+            latest=trial
+            base=cost
     # A visual question about a previous generated image should receive its
     # actual pixels in the latest user turn, not only inside a historical
     # tool-response envelope. Rebuild from the archive after model switches.
@@ -302,7 +385,7 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False):
                 reference=[{'type':'text','text':f'Actual most recent generated image from conversation message {candidate_row["seq"]}, supplied again for visual context. If the question concerns this image, inspect its pixels, not the earlier generation instructions.'},
                            {'type':'image_url','image_url':{'url':'data:image/png;base64,'+base64.b64encode(png).decode('ascii')}}]
                 trial={'role':'user','content':reference+parts}
-                cost=engine.count([trial])
+                cost=count([trial])
                 if cost<=budget and len(json.dumps(trial).encode('utf-8'))<=64*1024*1024:
                     latest=trial;base=cost;direct_image_seq=candidate_row['seq']
     pairs=[];cutoff=seq
@@ -341,7 +424,7 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False):
         if vision and size and direct_image_seq is None and media_bytes+encoded_size<=64*1024*1024 and used+cost+2048<=budget:
             png=archive.generated_image(chat,row['seq'])
             if png and png.startswith(b'\x89PNG\r\n\x1a\n'):
-                candidate=pair(row,p[0]['content'],png)
+                candidate=pair(row,p[0]['content'],png,append_permission=False)
                 candidate_cost=turn_cost(engine,candidate)
                 if used+candidate_cost<=budget:
                     p,cost=candidate,candidate_cost
@@ -352,12 +435,12 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False):
         while pairs and used>recent_limit:
             if pair_media(pairs[0]) and not any(pair_media(p) for p in pairs[1:]):break
             dropped=pairs.pop(0)
-            used=engine.count(flatten(pairs)+[latest])
+            used=count(flatten(pairs)+[latest])
             cutoff=seq if not pairs else rows[len(pairs)-1]['seq']
     # A stable summary prefix plus a few query-specific historical excerpts.
     summary=mem['summary'] if mem and mem['through']<cutoff else ''
     through=mem['through'] if summary else 0
-    if has_older and context>=2048 and through<cutoff-1 and (not summary or cutoff-through>=5):
+    if html_target is None and has_older and context>=2048 and through<cutoff-1 and (not summary or cutoff-through>=5):
         try:summary=summarize(engine,chat,cutoff,context,summary,through,revision)
         except (OSError,ValueError,KeyError,IndexError) as exc:
             print('Context summary deferred:',exc,flush=True)
@@ -367,17 +450,17 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False):
     # Verify the actual formatted prompt; reduce optional memory first.
     chosen=[]
     if summary:
-        if engine.count(system_memory(summary,[])+flatten(pairs)+[latest])>budget:
+        if count(system_memory(summary,[])+flatten(pairs)+[latest])>budget:
             summary=''
     for h in hits:
         trial=system_memory(summary,chosen+[h])+flatten(pairs)+[latest]
-        if engine.count(trial)<=budget:chosen.append(h)
+        if count(trial)<=budget:chosen.append(h)
         if len(chosen)>=4:break
     messages=system_memory(summary,chosen)+flatten(pairs)+[latest]
-    while engine.count(messages)>budget:
+    while count(messages)>budget:
         if chosen:chosen.pop()
         elif summary:summary=''
         elif pairs:pairs.pop(0)
         else:break
         messages=system_memory(summary,chosen)+flatten(pairs)+[latest]
-    return messages
+    return with_system(messages)

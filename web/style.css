@@ -131,16 +131,23 @@ main:has(.message) .composer,main:has(.message) .attachments{width:min(calc(100%
 
 /* Isolated, viewport-sized HTML preview. */
 .code-actions{display:flex;align-items:center;gap:6px}
-.markdown .play-code{display:grid;place-items:center;border:0;background:transparent;color:#ddd;cursor:pointer;padding:4px 8px;border-radius:5px}
-.markdown .play-code:hover{background:#444}
+.markdown :is(.play-code,.edit-html-code){display:grid;place-items:center;border:0;background:transparent;color:#ddd;cursor:pointer;padding:4px 8px;border-radius:5px}
+.markdown :is(.play-code,.edit-html-code):hover:not(:disabled){background:#444}
+.markdown .edit-html-code:disabled{opacity:.45;cursor:default}
 .html-preview{position:fixed;inset:0;margin:0;padding:0;width:100%;height:100%;max-width:none;max-height:none;border:0;background:#242424;color:#eee}
 .html-preview[open]{display:flex;flex-direction:column}
 .html-preview::backdrop{background:#242424}
 .preview-header{display:flex;align-items:center;justify-content:space-between;flex-shrink:0;height:42px;padding:0 12px;background:#242424;font-size:13px}
+.preview-actions{display:flex;align-items:center;gap:8px}
+.preview-repair{padding:5px 10px;border:1px solid #555;border-radius:5px;background:#333;color:#eee;font:inherit;cursor:pointer}
+.preview-repair:disabled{opacity:.5;cursor:default}
 .preview-close{display:grid;place-items:center;width:30px;height:30px;border:0;background:transparent;border-radius:50%;color:#eee;font:24px/1 system-ui;cursor:pointer}
 .preview-close:hover{background:#444}
 .preview-stage{flex:1;min-height:0;overflow:hidden;background:white}
 .preview-stage iframe{display:block;border:0;width:100%;height:100%;background:white}
+.preview-stage.has-diagnostics{overflow:auto;background:#242424}
+.preview-diagnostics{margin:0;padding:16px;color:#f4c8bc;font:13px/1.6 monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.html-edit-diagnostic{border:0;background:transparent;color:inherit;font:inherit;text-decoration:underline;cursor:pointer}
 
 /* Compact code blocks with independent scrolling and a fixed header. */
 .markdown .code-block{min-width:0;max-width:100%}
@@ -414,6 +421,9 @@ main:has(.message) .welcome-title{display:none}
 .shell-run-command,.shell-run-output{font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:0;padding:8px 12px;max-width:100%;user-select:text}
 .shell-run-output{border-top:1px solid #454545;max-height:320px;overflow:auto;overscroll-behavior:contain;color:#c9c9c9}
 .shell-run-output[hidden],.shell-run-cwd[hidden]{display:none}
+.code-read{min-width:0;max-width:100%;margin:8px 0 12px;border:1px solid #454545;border-radius:10px;background:#292929}
+.code-read summary{padding:8px 12px;color:#ccc;font-size:13px;cursor:pointer}
+.code-read pre{margin:0;padding:8px 12px;max-height:240px;overflow:auto;overscroll-behavior:contain;border-top:1px solid #454545;font:13px/1.5 ui-monospace,monospace;color:#ddd}
 .viewed-image-run .shell-run-cwd{padding-bottom:8px}
 .viewed-image{display:block;width:auto;height:auto;max-width:min(calc(100% - 24px),320px);max-height:280px;object-fit:contain;margin:0 12px 12px;border-radius:8px;cursor:pointer}
 .viewed-image-unavailable{padding:8px 12px 12px;color:#aaa;font-size:12px}

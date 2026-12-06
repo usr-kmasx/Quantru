@@ -14,12 +14,41 @@
   // Never fetch model-generated image URLs automatically.
   md.renderer.rules.image = (tokens, i) => md.utils.escapeHtml(tokens[i].content || 'Image');
   const fence = md.renderer.rules.fence;
+  function closedFence(token, lineCount) {
+    // The token's source range includes an explicit closer, but its
+    // content excludes it. During streaming require that line to have
+    // ended so more text cannot turn it into part of the code.
+    const [start,end]=token.map;
+    return end<lineCount && token.content.endsWith('\n') &&
+      end-start===token.content.split('\n').length+1;
+  }
+  window.copyableHtmlEdit=(answer,timeline)=>{
+    const characters=Array.from(answer);
+    return timeline.filter(item=>item.kind==='text').map(item=>{
+      const text=characters.slice(item.start,item.end).join('');
+      if(item.html_result)return text;
+      const lines=text.split(/\r\n?|\n/);
+      for(const token of md.parse(text,{}).reverse()){
+        if(token.type==='fence' && /^(html|htm)(?:\s|$)/i.test(token.info.trim())){
+          lines.splice(token.map[0],token.map[1]-token.map[0]);
+        }
+      }
+      return lines.join('\n').trim();
+    }).filter(Boolean).join('\n\n');
+  };
   md.renderer.rules.fence = (tokens,i,options,env,self) => {
     const token=tokens[i];
     const lang=md.utils.escapeHtml(token.info.trim().split(/\s+/)[0] || 'text');
     const playable = /^(html|htm)$/i.test(lang);
+    if (playable && env.codeTarget?.hideHtml) return '';
     const play = playable ? '<button type="button" class="play-code" title="Preview HTML" aria-label="Preview HTML"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg></button>' : '';
-    return '<div class="code-block"><div class="code-header"><span>'+lang+'</span><div class="code-actions">'+play+'<button type="button" class="copy-code">Copy</button></div></div>'+fence(tokens,i,options,env,self)+'</div>';
+    const target=env.codeTarget;
+    const blockId=target?[target.seq,target.revision,target.segment,token.map[0]].join(':'):'';
+    let edit = '';
+    if (playable && token.content && target?.editable && (target.editable!=='closed' || closedFence(token,env.lineCount))) {
+      edit = '<button type="button" class="edit-html-code" title="Edit HTML" aria-label="Edit HTML"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m14 6 4 4M4 20l1-5L16 4a2.8 2.8 0 0 1 4 4L9 19l-5 1Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg></button>';
+    }
+    return '<div class="code-block"'+(blockId?' data-block-id="'+md.utils.escapeHtml(blockId)+'"':'')+'><div class="code-header"><span>'+lang+'</span><div class="code-actions">'+play+edit+'<button type="button" class="copy-code">Copy</button></div></div>'+fence(tokens,i,options,env,self)+'</div>';
   };
   const linkOpen=md.renderer.rules.link_open || ((tokens,i,options,env,self)=>self.renderToken(tokens,i,options));
   md.renderer.rules.link_open=(tokens,i,options,env,self)=>{
@@ -138,13 +167,13 @@
     if(final)fadeStates.delete(root);
   }
   const pending=new WeakMap();
-  window.renderMarkdown=(node,source,final=false,afterRender)=>{
+  window.renderMarkdown=(node,source,final=false,afterRender,htmlTarget=null)=>{
     let job=pending.get(node);
     if(job){
-      job.source=source;job.afterRender=afterRender;
+      job.source=source;job.afterRender=afterRender;job.htmlTarget=htmlTarget;
       if(!final)return;
       clearTimeout(job.timer);
-    }else job={source,afterRender,timer:0};
+    }else job={source,afterRender,htmlTarget,timer:0};
     const draw=()=>{
       pending.delete(node);
       if(!node.isConnected)return;
@@ -152,7 +181,8 @@
       const scrollAnchor=typeof captureChatAnchor==='function'&&!followLatest&&!historyBusy&&node.closest('.messages')&&node.getBoundingClientRect().top<chatViewportTop()+1?captureChatAnchor():null;
       node.classList.add('markdown');
       const next=document.createElement("div");
-      next.innerHTML=DOMPurify.sanitize(md.render(source),{ADD_TAGS:['eq','eqn','eqno'],ADD_ATTR:['target','rel','aria-hidden'],FORBID_TAGS:['img','iframe','object','embed','form'],FORBID_ATTR:['src','srcset']});
+      const env={codeTarget:job.htmlTarget,lineCount:job.htmlTarget?.editable==='closed'?source.split(/\r\n?|\n/).length:0};
+      next.innerHTML=DOMPurify.sanitize(md.render(source,env),{ADD_TAGS:['eq','eqn','eqno'],ADD_ATTR:['target','rel','aria-hidden'],FORBID_TAGS:['img','iframe','object','embed','form'],FORBID_ATTR:['src','srcset']});
       // GFM task boxes, rendered as non-editable indicators.
       for(const li of next.querySelectorAll('li')){
         const first=li.firstChild?.nodeType===3?li.firstChild:li.querySelector('p')?.firstChild;
@@ -194,24 +224,113 @@
   };
   const preview = document.querySelector('.html-preview');
   const stage = preview.querySelector('.preview-stage');
-  function openHTML(source) {
-    stage.replaceChildren();
+  const repairButton = preview.querySelector('.preview-repair');
+  const runtimeReports = new Map();
+  let previewRun = null;
+  window.previewDiagnosticsFor = (chat, blockId) => runtimeReports.get(chat+'/'+blockId) || [];
+  window.addEventListener('message', event => {
+    const run=previewRun;
+    const data=event.data;
+    if (!run?.blockId || !preview.open || event.source!==run.frame.contentWindow || event.origin!=='null' ||
+        data?.type!=='quantru-runtime-diagnostic' || data.token!==run.token ||
+        typeof data.message!=='string' || !data.message.trim() || data.message.length>320) return;
+    const key=run.chat+'/'+run.blockId;
+    const reports=previewDiagnosticsFor(run.chat,run.blockId);
+    if (reports.length>=12) return;
+    const report={message:data.message.trim(),line:Number.isSafeInteger(data.line)&&data.line>0?data.line:null,
+      column:Number.isSafeInteger(data.column)&&data.column>0?data.column:null};
+    if (reports.some(item=>item.message===report.message&&item.line===report.line&&item.column===report.column))return;
+    if (!runtimeReports.has(key)&&runtimeReports.size>=100)runtimeReports.delete(runtimeReports.keys().next().value);
+    runtimeReports.set(key,[...reports,report]);
+    // The fallback in saveStart also covers a Preview opened while its
+    // validated block is visible but the response is still streaming.
+    archiveRequest('/html-diagnostics',{chat:run.chat,block_id:run.blockId,diagnostics:[report]}).catch(()=>{});
+  });
+  // The sandbox forwards plain diagnostics through one bounded channel.
+  function showRuntimeErrors(insertLine, insertColumn, metaLength, token, targetOrigin) {
+    const inserted = metaLength + document.currentScript.outerHTML.length;
+    let panel;
+    let sent=0;
+    const post=parent.postMessage.bind(parent);
+    function report(message, line=null, column=null) {
+      if (!panel) {
+        panel = document.createElement('pre');
+        panel.setAttribute('role','alert');
+        panel.style.cssText = 'position:fixed;inset:auto 0 0;z-index:2147483647;margin:0;max-height:35vh;overflow:auto;padding:12px;background:#2c2020;color:#fff;white-space:pre-wrap;overflow-wrap:anywhere;font:13px monospace';
+      }
+      const location=line?' (line '+line+(column?', column '+column:'')+')':'';
+      if (panel.textContent.length < 4000) panel.append(document.createTextNode(message+location+'\n'));
+      (document.body || document.documentElement).append(panel);
+      if (token&&sent<12) {
+        sent++;
+        post({type:'quantru-runtime-diagnostic',token,message:message.slice(0,320),line,column},targetOrigin);
+      }
+    }
+    addEventListener('error', event => {
+      if (!event.message) return;
+      const line=event.filename===document.URL&&event.lineno?event.lineno:null;
+      let column=line&&event.colno?event.colno:null;
+      if (line===insertLine && column>=insertColumn+inserted) column-=inserted;
+      report('JavaScript: '+event.message,line,column);
+    });
+    addEventListener('unhandledrejection', event => report('Unhandled promise rejection: '+(event.reason?.message ?? String(event.reason))));
+  }
+  window.openHTMLPreview = (source,blockId) => {
+    repairButton.hidden = true;
+    repairButton.onclick = null;
+    stage.classList.remove('has-diagnostics');
     const frame = document.createElement('iframe');
+    const token=blockId?newChatUUID():null;
+    previewRun=blockId?{frame,blockId,chat:chatId,token}:null;
     frame.setAttribute('sandbox','allow-scripts');
     frame.setAttribute('referrerpolicy','no-referrer');
     frame.title = 'HTML preview';
     const policy = "default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';";
-    frame.srcdoc = '<meta http-equiv="Content-Security-Policy" content="'+policy+'">'+source;
-    stage.append(frame);
+    const offset = QuantruHTML.previewOffset(source);
+    const preceding = source.slice(0,offset);
+    const lines = preceding.split(/\r\n?|\n/);
+    const meta = '<meta http-equiv="Content-Security-Policy" content="'+policy+'">';
+    const runtime = showRuntimeErrors.toString().replace(/\r?\n\s*/g,' ');
+    const argumentsJSON=JSON.stringify([lines.length,lines.at(-1).length+1,meta.length,token,location.origin]);
+    const bootstrap = meta+'<script>('+runtime+').apply(null,'+argumentsJSON+');<\/script>';
+    frame.srcdoc = preceding+bootstrap+source.slice(offset);
+    stage.replaceChildren(frame);
     if (!preview.open) preview.showModal();
-  }
+  };
+  window.openHTMLDiagnostic = (message, repair) => {
+    previewRun=null;
+    const diagnostic = document.createElement('pre');
+    diagnostic.className = 'preview-diagnostics';
+    diagnostic.textContent = message;
+    stage.classList.add('has-diagnostics');
+    stage.replaceChildren(diagnostic);
+    repairButton.hidden = !repair;
+    repairButton.onclick = repair || null;
+    repairButton.disabled = !repair || !canStartHtmlRepair();
+    if (!preview.open) preview.showModal();
+  };
   preview.querySelector('.preview-close').onclick = () => preview.close();
-  preview.addEventListener('close', () => stage.replaceChildren());
+  preview.addEventListener('close', () => {
+    if (!preview.open) {
+      previewRun=null;
+      stage.replaceChildren();
+      repairButton.hidden = true;
+      repairButton.onclick = null;
+    }
+  });
   document.addEventListener('click', e => {
     const play = e.target.closest('.play-code');
-    if (!play) return;
-    const code = play.closest('.code-block').querySelector('pre code');
-    if (code) openHTML(code.textContent);
+    if (play) {
+      const block=play.closest('.code-block');
+      const code=block.querySelector('pre code');
+      if (code) openHTMLPreview(code.textContent,block.dataset.blockId);
+      return;
+    }
+    const edit = e.target.closest('.edit-html-code');
+    if (edit) {
+      const id=edit.closest('.code-block').dataset.blockId;
+      if (id) startHtmlEdit({block_id:id});
+    }
   });
   document.addEventListener('click',async e=>{
     const button=e.target.closest('.copy-code');

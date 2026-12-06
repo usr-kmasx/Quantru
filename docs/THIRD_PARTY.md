@@ -17,5 +17,8 @@ Quantru integrates independently developed software and model artifacts. Their u
 | Highlight.js | https://github.com/highlightjs/highlight.js |
 | KaTeX | https://github.com/KaTeX/KaTeX |
 | markdown-it-texmath | https://github.com/goessner/markdown-it-texmath |
+| parse5 | https://github.com/inikulin/parse5 |
+| CSSTree | https://github.com/csstree/csstree |
+| Acorn | https://github.com/acornjs/acorn |
 
 The bundled frontend license notices are preserved in `web/vendor/LICENSE-*.txt`. Frontend dependency versions are recorded in `frontend-deps/package.json` and its lockfile. Engine binaries and voice models are obtained from upstream during installation and are not redistributed in this repository. Check upstream model cards and licenses before redistributing model files or outputs.

@@ -132,6 +132,7 @@ function beginChatRename(row,chat){
 function rememberChat(){try{localStorage.setItem('quantru.activeChat',chatId);}catch(_){}}
 function resetChat(){
   cancelEdit();cancelFollow();turns.length=0;messages.replaceChildren();
+  setHtmlEditTarget(null);
   selectedFiles=[];input.value='';resetDraftUndo();renderAttachments();form.classList.remove('expanded');
   chatId=newChatUUID();nextSeq=1;olderAvailable=false;followLatest=true;
   chatRevision=viewRevision=liveVersion=null;remotePending=false;
@@ -156,9 +157,11 @@ function appendGeneratedImage(reply,chat,seq,before=null){
   container.append(image,download);reply.insertBefore(container,before);return container;
 }
 // Each inference round owns its own thought block.
-function appendThoughtBlock(reply,before=null,active=false){
+function appendThoughtBlock(reply,before=null,active=false,afterTool=null){
   const details=document.createElement('details');details.className='thinking';details.open=active;
-  const summary=document.createElement('summary');summary.textContent=active?'Thinking…':'Thought process';
+  const resumed=afterTool==='code_read'?'after reading':afterTool==='code_search'?'after searching':afterTool==='generated_image'?'about the image':'';
+  const finishedLabel='Thought process'+(resumed?' '+resumed:'');
+  const summary=document.createElement('summary');summary.textContent=active?'Thinking'+(resumed?' '+resumed:'')+'…':finishedLabel;
   const trace=document.createElement('div');trace.className='thinking-text';
   let text='',following=true,finished=!active;
   const nearBottom=()=>trace.scrollHeight-trace.clientHeight-trace.scrollTop<=24;
@@ -171,7 +174,7 @@ function appendThoughtBlock(reply,before=null,active=false){
   details.addEventListener('toggle',()=>{if(details.open)paint(true);scheduleFollow();});
   details.append(summary,trace);reply.insertBefore(details,before);
   return {details,setText(value,final=false){if(value!==text||final){text=value;paint(final);}},
-    finish(collapse=true){if(!finished){finished=true;summary.textContent='Thought process';paint(true);if(collapse)details.open=false;}}};
+    finish(){if(!finished){finished=true;summary.textContent=finishedLabel;paint(true);}}};
 }
 function splitThoughts(text,boundaries){
   const chars=Array.from(text||'');
@@ -342,6 +345,10 @@ function initResponseTimeline(turn){
   turn.reply.replaceChildren(anchor);turn.responseAnchor=anchor;
   turn.responseBlocks=new Map();
 }
+function showHtmlEditDiagnostic(turn,item){
+  const id=chatId;
+  openHTMLDiagnostic(item.message,item.html_repair?()=>startHtmlRepair(id,turn.seq,item.html_repair):null);
+}
 function renderResponseTimeline(turn,record,pending=false){
   const scrollAnchor=!followLatest&&!historyBusy&&turn.reply?.isConnected?captureChatAnchor():null;
   if(!turn.responseAnchor)initResponseTimeline(turn);
@@ -363,21 +370,55 @@ function renderResponseTimeline(turn,record,pending=false){
     const block=obtain(id,kind,()=>{const box=document.createElement('div');box.className='generation-stopped';reply.insertBefore(box,anchor);return {box};});
     if(block.box.textContent!==text)block.box.textContent=text;
   }
-  for(const item of steps){
+  for(const [index,item] of steps.entries()){
     const id=item.id;
     if(item.kind==='thinking'||item.kind==='text'){
       const thinking=item.kind==='thinking';
       const value=(thinking?thoughts:answers).slice(item.start,item.end).join('');
-      const running=active===id;
+      const running=active===id&&!item.html_result;
       const block=obtain(id,item.kind,()=>{
-        if(thinking){const thought=appendThoughtBlock(reply,anchor,running);return {box:thought.details,thought};}
+        if(thinking){const thought=appendThoughtBlock(reply,anchor,running,steps[index-1]?.kind);return {box:thought.details,thought};}
         const box=document.createElement('div');reply.insertBefore(box,anchor);return {box};
       });
       if(thinking){
         if(block.value!==value||block.running!==running)block.thought.setText(value,!running);
         if(block.running&&!running)block.thought.finish();
-      }else if(block.value!==value||block.running!==running)renderMarkdown(block.box,value,!running,scheduleFollow);
+      }else{
+        const editable=turn.seq&&(item.html_result||!pending&&record.status==='complete'?'all':pending?'closed':'');
+        if(block.value!==value||block.running!==running||block.editable!==editable){
+          const target=turn.seq&&turn.code_revision?{seq:turn.seq,revision:turn.code_revision,segment:item.start,editable,
+            hideHtml:!!turn.html_edit&&!item.html_result}:null;
+          renderMarkdown(block.box,value,!running,scheduleFollow,target);
+          block.editable=editable;
+        }
+      }
       block.value=value;block.running=running;
+    }else if(item.kind==='code_read'||item.kind==='code_search'){
+      obtain(id,item.kind,()=>{
+        const box=document.createElement('details');
+        box.className='code-read';box.open=true;
+        const heading=document.createElement('summary');
+        heading.title=item.version;
+        const excerpt=document.createElement('pre');
+        if(item.kind==='code_search'){
+          const count=item.matches.length;
+          heading.textContent='Search HTML · '+item.query+' · '+count+(count===1?' match':' matches')+(item.next_line?' shown':'');
+          excerpt.textContent=item.matches.map(match=>{
+            const lines=match.context.map(line=>({line:line.line,text:line.line+': '+line.text}));
+            lines.push({line:match.line,text:match.line+':'+match.column+': '+(match.excerpt_column>1?'…':'')+match.text});
+            return lines.sort((a,b)=>a.line-b.line).map(item=>item.text).join('\n');
+          }).join('\n\n');
+          excerpt.hidden=!count;
+        }else{
+          const lastLine=item.start_line+item.text.split('\n').length-1;
+          const range=item.start_line===lastLine?'line '+item.start_line:'lines '+item.start_line+'–'+lastLine;
+          heading.textContent='Read HTML · '+range+(item.start_column>1?', starting at column '+item.start_column:'');
+          excerpt.textContent=item.text;
+        }
+        box.append(heading,excerpt);
+        reply.insertBefore(box,anchor);
+        return {box};
+      });
     }else if(item.kind==='tool'||item.kind==='draft'||item.kind==='unfinished'){
       const r=item.kind==='tool'?runs.get(item.idx):item.kind==='draft'?drafts[item.draft_id]:item;
       if(!r)continue;
@@ -394,7 +435,19 @@ function renderResponseTimeline(turn,record,pending=false){
     }else if(item.kind==='generated_image'){
       obtain(id,item.kind,()=>({box:appendGeneratedImage(reply,chatId,turn.seq,anchor)}));
     }else if(item.kind==='error'){
-      note(id,'error',item.message||'Generation failed');
+      if(item.html_edit){
+        obtain(id,'html-edit-error',()=>{
+          const box=document.createElement('div');
+          box.className='generation-stopped';
+          const button=document.createElement('button');
+          button.type='button';button.className='html-edit-diagnostic';
+          button.textContent='View HTML edit error';
+          button.onclick=()=>showHtmlEditDiagnostic(turn,item);
+          box.append(button);
+          reply.insertBefore(box,anchor);
+          return {box};
+        });
+      }else note(id,'error',item.message||'Generation failed');
     }
   }
   if(!pending&&record.status==='stopped')note('stopped','stopped','Generation stopped');
@@ -444,7 +497,7 @@ function finishResponseRecord(record,state,error){
   record.shell_drafts={};
   if(error&&!record.timeline?.some(t=>t.kind==='error'))record.error=error;
 }
-function restoreTurn(record){
+function restoreTurn(record,disclosures){
   const turn={...record,files:[],savedFiles:record.files,content:null,saved:true,recordKey:JSON.stringify(record)};
   const user=bubble('user','');turn.userBubble=user;
   const text=document.createElement('div');text.className='user-text';text.textContent=turn.text;turn.userText=text;user.append(text);
@@ -461,6 +514,12 @@ function restoreTurn(record){
   const reply=bubble('assistant','');turn.reply=reply;
   initResponseTimeline(turn);
   renderResponseTimeline(turn,turn,turn.status==='pending');
+  if(disclosures){
+    for(const [id,state] of disclosures){
+      const block=turn.responseBlocks.get(id);
+      if(block?.kind===state.kind&&block.box.tagName==='DETAILS')block.box.open=state.open;
+    }
+  }
   if(turn.status==='pending')reply.classList.add('streaming');
   turn.replyActions=actionBar(turn,'assistant');
   return turn;
@@ -500,7 +559,7 @@ async function loadOlder(){
     // Capture after the request: the reader may have moved while it was pending.
     const following=followLatest,anchor=captureChatAnchor(),first=turns[0].userBubble;
     pauseFollow();
-    const restored=data.turns.map(restoreTurn);
+    const restored=data.turns.map(record=>restoreTurn(record));
     for(const t of restored)for(const node of [t.userBubble,t.userActions,t.reply,t.replyActions])messages.insertBefore(node,first);
     turns.unshift(...restored);olderAvailable=data.more;olderControl();
     followLatest=following;
@@ -532,7 +591,10 @@ async function saveStart(turn){
   if(!turn.seq)turn.seq=nextSeq;
   turn.generationId=newChatUUID();
   const media=turn.savedFiles||turn.files.map(f=>({name:f.name,type:f.type}));
-  const saved=await archiveRequest('/begin',{chat:chatId,seq:turn.seq,text:turn.text,content:turn.content,files:media,mode,expected_revision:chatRevision,generation_id:turn.generationId});
+  const blockId=turn.htmlTarget?.block_id;
+  const runtime=blockId?previewDiagnosticsFor(chatId,blockId):[];
+  const saved=await archiveRequest('/begin',{chat:chatId,seq:turn.seq,text:turn.text,content:turn.content,files:media,mode,expected_revision:chatRevision,generation_id:turn.generationId,html_edit:turn.htmlTarget,runtime_diagnostics:runtime.length?runtime:undefined});
+  turn.code_revision=saved.code_revision;
   chatRevision=saved.revision;
   turn.saved=true;turn.savedFiles=media;nextSeq=turn.seq+1;rememberChat();refreshChats();
 }
@@ -570,11 +632,18 @@ async function syncPage(id){
   const next=[];
   for(const record of records){
     let turn=old.get(record.seq);
+    let disclosures;
     if(turn&&turn.recordKey!==JSON.stringify(record)){
+      if(turn.code_revision===record.code_revision){
+        disclosures=new Map();
+        for(const [id,block] of turn.responseBlocks||[]){
+          if(block.box.tagName==='DETAILS')disclosures.set(id,{kind:block.kind,open:block.box.open});
+        }
+      }
       for(const n of [turn.userBubble,turn.userActions,turn.reply,turn.replyActions])n?.remove();
       old.delete(record.seq);turn=null;
     }
-    if(!turn)turn=restoreTurn(record);
+    if(!turn)turn=restoreTurn(record,disclosures);
     old.delete(record.seq);next.push(turn);
   }
   for(const t of old.values())for(const n of [t.userBubble,t.userActions,t.reply,t.replyActions])n?.remove();

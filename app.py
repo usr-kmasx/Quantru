@@ -171,6 +171,10 @@ class Quantru(Adw.Application):
         action.connect('activate',lambda *_:self.view.reload())
         self.add_action(action)
         self.set_accels_for_action('app.reload',['<Control>r'])
+        action=Gio.SimpleAction.new('new-chat',None)
+        action.connect('activate',self.new_chat)
+        self.add_action(action)
+        self.set_accels_for_action('app.new-chat',['<Control>n'])
         self.window.present()
         try:self.tray=Tray(self,APP_ID)
         except GLib.Error as e:print("Tray unavailable:",e.message,flush=True)
@@ -229,6 +233,8 @@ class Quantru(Adw.Application):
 
     def window_visibility_changed(self,window,_param):
         if self.tray:self.tray.set_window_visible(window.get_visible())
+        if window.get_visible() and self.stack.get_visible_child_name()=='chat':
+            self.view.evaluate_javascript('window.quantruRefreshReasoning?.()',-1,'quantru-reasoning',None,None,None)
 
     def refresh_tray_state(self):
         if not self.tray:return
@@ -367,6 +373,11 @@ class Quantru(Adw.Application):
     def focus_preview_changed(self,manager,value):
         if (self.view.get_uri() or '').startswith(URL):
             self.preview_keyboard=value.to_boolean()
+
+    def new_chat(self,*_):
+        if (self.view.get_uri() or '').startswith(URL):
+            script="if (!document.querySelector('dialog[open]')) document.querySelector('.new-chat')?.click();"
+            self.view.evaluate_javascript(script,-1,None,None,None,None,None)
 
     def native_tab(self,controller,keyval,keycode,state):
         if self.preview_keyboard or not (self.view.get_uri() or '').startswith(URL):return False

@@ -18,12 +18,12 @@ def step(entry,kind,**fields):
     entry['timeline'].append(item)
     return item
 
-def append_text(entry,kind,value):
+def append_text(entry,kind,value,*,html_result=False):
     if not value:return False
     field='thinking' if kind=='thinking' else 'answer'
     start=len(entry[field])
     last=entry['timeline'][-1] if entry['timeline'] else None
-    join=last and last['kind']==kind and last['end']==start
+    join=not html_result and last and last['kind']==kind and last['end']==start and not last.get('html_result')
     separate=kind=='text' and bool(start) and not join
     if separate:
         entry[field]+='\n\n'
@@ -31,13 +31,16 @@ def append_text(entry,kind,value):
     entry[field]+=value
     end=len(entry[field])
     if join:last['end']=end
+    elif html_result:step(entry,kind,start=start,end=end,html_result=True)
     else:step(entry,kind,start=start,end=end)
     return separate
 
-def event(chat,chunk):
+def event(chat,chunk,*,commit=True):
     with LOCK:
         entry=LIVE.get(chat)
         if entry is None:return
+        # Render a final event for delivery before publishing it to readers.
+        if not commit:entry=copy.deepcopy(entry)
         if chunk=='[DONE]':
             entry['done']=True;entry['version']+=1;return
         if not isinstance(chunk,dict):return
@@ -47,7 +50,13 @@ def event(chat,chunk):
         # Within a delta, reasoning precedes visible content consistently.
         changed=bool(delta.get('reasoning_content') or delta.get('content'))
         append_text(entry,'thinking',delta.get('reasoning_content') or '')
-        if append_text(entry,'text',delta.get('content') or ''):chunk['answer_break']=True
+        if append_text(entry,'text',delta.get('content') or '',html_result=bool(chunk.get('html_result'))):chunk['answer_break']=True
+        if chunk.get('code_read'):
+            step(entry,'code_read',**chunk['code_read'])
+            changed=True
+        if chunk.get('code_search'):
+            step(entry,'code_search',**chunk['code_search'])
+            changed=True
         if chunk.get('generation_stats'):entry['generation_stats']=chunk['generation_stats']
         if chunk.get('image_status'):entry['status']=chunk['image_status']
         if chunk.get('image_generated'):
@@ -58,7 +67,9 @@ def event(chat,chunk):
         if error:
             entry['failed']=True
             message=str(error.get('message') or error) if isinstance(error,dict) else str(error)
-            step(entry,'error',message=message);changed=True
+            fields={'html_edit':True} if chunk.get('html_edit_error') else {}
+            if chunk.get('html_repair_available'):fields['html_repair']=entry['owner']
+            step(entry,'error',message=message,**fields);changed=True
         e=chunk.get('shell_event')
         if e:
             if e['type']=='writing':

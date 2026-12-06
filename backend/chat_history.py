@@ -7,7 +7,7 @@ import re
 import sqlite3
 import time
 import uuid
-from . import documents, attachment_store
+from . import documents, attachment_store, html_edit
 
 DB = pathlib.Path(__file__).resolve().parent / 'chats.sqlite3'
 PAGE = 12
@@ -33,6 +33,9 @@ def init():
           thinking TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending',
           content TEXT NOT NULL,files TEXT NOT NULL,PRIMARY KEY(chat,seq));
         CREATE INDEX IF NOT EXISTS chats_updated ON chats(updated DESC,id);
+        CREATE TABLE IF NOT EXISTS html_runtime_errors(
+          chat TEXT NOT NULL,seq INTEGER NOT NULL,block_id TEXT NOT NULL,diagnostics TEXT NOT NULL,
+          PRIMARY KEY(chat,seq,block_id),FOREIGN KEY(chat,seq) REFERENCES turns(chat,seq) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS generated_images(
           chat TEXT NOT NULL,seq INTEGER NOT NULL,png BLOB NOT NULL,prompt TEXT NOT NULL,
           PRIMARY KEY(chat,seq), FOREIGN KEY(chat,seq) REFERENCES turns(chat,seq) ON DELETE CASCADE);
@@ -56,6 +59,14 @@ def init():
             db.execute('ALTER TABLE turns ADD COLUMN thinking_boundaries TEXT')
         if 'timeline' not in {r[1] for r in db.execute('PRAGMA table_info(turns)')}:
             db.execute('ALTER TABLE turns ADD COLUMN timeline TEXT')
+        if 'html_edit' not in {r[1] for r in db.execute('PRAGMA table_info(turns)')}:
+            db.execute('ALTER TABLE turns ADD COLUMN html_edit TEXT')
+        if 'html_failure' not in {r[1] for r in db.execute('PRAGMA table_info(turns)')}:
+            db.execute('ALTER TABLE turns ADD COLUMN html_failure TEXT')
+        if 'html_change' not in {r[1] for r in db.execute('PRAGMA table_info(turns)')}:
+            db.execute('ALTER TABLE turns ADD COLUMN html_change TEXT')
+        if 'tool_context' not in {r[1] for r in db.execute('PRAGMA table_info(turns)')}:
+            db.execute('ALTER TABLE turns ADD COLUMN tool_context TEXT')
         columns={r[1] for r in db.execute('PRAGMA table_info(shell_runs)')}
         if 'kind' not in columns:db.execute("ALTER TABLE shell_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'shell'")
         if 'image_digest' not in columns:db.execute('ALTER TABLE shell_runs ADD COLUMN image_digest TEXT')
@@ -94,11 +105,13 @@ def page(chat,before=None):
     with connect() as db:
         revision=db.execute('SELECT updated FROM chats WHERE id=?',(chat,)).fetchone()
         if not revision: raise ValueError('Chat not found')
-        rows=db.execute('SELECT seq,text,answer,thinking,status,files,generation_stats,thinking_boundaries,timeline,EXISTS(SELECT 1 FROM generated_images g WHERE g.chat=turns.chat AND g.seq=turns.seq) AS generated_image FROM turns WHERE chat=? AND seq<? ORDER BY seq DESC LIMIT ?', (chat,before or 1000000001,PAGE+1)).fetchall()
+        rows=db.execute('SELECT seq,text,answer,thinking,status,files,generation_stats,thinking_boundaries,timeline,html_edit,generation_id,EXISTS(SELECT 1 FROM generated_images g WHERE g.chat=turns.chat AND g.seq=turns.seq) AS generated_image FROM turns WHERE chat=? AND seq<? ORDER BY seq DESC LIMIT ?', (chat,before or 1000000001,PAGE+1)).fetchall()
         turns=[dict(r,files=json.loads(r['files']),generation_stats=json.loads(r['generation_stats']) if r['generation_stats'] else None) for r in reversed(rows[:PAGE])]
         for turn in turns:
+            turn['code_revision']=html_edit.code_revision(turn.pop('generation_id'))
             turn['thinking_boundaries']=json.loads(turn['thinking_boundaries']) if turn['thinking_boundaries'] else []
             turn['timeline']=json.loads(turn['timeline']) if turn['timeline'] is not None else None
+            turn['html_edit']=json.loads(turn['html_edit']) if turn['html_edit'] else None
             turn['shell_runs']=[dict(r) for r in db.execute('SELECT idx,command,cwd,output,exit_code,status,kind,gallery_total FROM shell_runs WHERE chat=? AND seq=? ORDER BY idx',(chat,turn['seq']))]
             for run in turn['shell_runs']:
                 if run['kind']=='view_all_images':
@@ -135,11 +148,90 @@ def claim_generation(chat,seq,owner):
         if not row or row[0]!=owner or row[1]!='pending':raise ValueError('This message is no longer awaiting generation.')
         chat_sync.start(chat,seq,owner)
 
+def html_edit_reference(target, seq):
+    if isinstance(target,dict) and set(target)=={'block_id'}:
+        selected,_,_,_=html_edit.block_coordinates(target['block_id'])
+        if selected>=seq:raise ValueError('Select an HTML block from an earlier response.')
+        return json.dumps(target)
+    if not isinstance(target,dict) or set(target)!={'seq','segment','line','source'}:
+        raise ValueError('Invalid HTML edit target.')
+    src=seqnum(target['seq'])
+    segment,line,source=(target[k] for k in ('segment','line','source'))
+    if src>=seq or any(type(n) is not int or n<0 for n in (segment,line)):
+        raise ValueError('Select an HTML block from an earlier completed response.')
+    if not isinstance(source,str) or not source or html_edit.size(source)>html_edit.MAX_HTML_BYTES:
+        raise ValueError('Select an HTML block of at most 1 MiB.')
+    return json.dumps({'seq':src,'segment':segment,'line':line,'digest':html_edit.digest(source)})
+
+def read_html_block(db,chat,ref):
+    if 'block_id' in ref:
+        selected,revision,offset,line=html_edit.block_coordinates(ref['block_id'])
+    else:
+        selected,revision,offset,line=ref['seq'],None,ref['segment'],ref['line']
+    src=db.execute("SELECT answer,timeline,status,generation_id,html_edit FROM turns WHERE chat=? AND seq=? AND status<>'pending'",(chat,selected)).fetchone()
+    if src is None:
+        raise ValueError('The selected HTML block changed or is no longer available. Select it again.')
+    actual_revision=html_edit.code_revision(src['generation_id'])
+    if revision is not None and revision!=actual_revision:
+        raise ValueError('The selected HTML block changed or is no longer available. Select it again.')
+    source=src['answer']
+    if src['timeline'] is not None:
+        segment=next((item for item in json.loads(src['timeline'])
+                      if item['kind']=='text' and item['start']==offset),None)
+        if (src['status']!='complete' or src['html_edit']) and not (segment and segment.get('html_result')):
+            raise ValueError('The selected HTML block changed or is no longer available. Select it again.')
+        source=source[segment['start']:segment['end']] if segment else ''
+    elif offset!=0 or src['status']!='complete' or src['html_edit']:
+        source=''
+    source=html_edit.resolve_fence(source,line,ref.get('digest'))
+    if not source or html_edit.size(source)>html_edit.MAX_HTML_BYTES:
+        raise ValueError('Select an HTML block of at most 1 MiB.')
+    return source,html_edit.block_id(selected,actual_revision,offset,line)
+
+def html_edit_job(chat, seq):
+    with connect() as db:
+        db.execute('BEGIN')
+        row=db.execute('SELECT html_edit FROM turns WHERE chat=? AND seq=?',(ident(chat),seqnum(seq))).fetchone()
+        if not row or not row['html_edit']:return None,None,None
+        ref=json.loads(row['html_edit'])
+        if 'repair' in ref:
+            failed=db.execute("SELECT html_failure FROM turns WHERE chat=? AND seq=? AND generation_id=? AND status='error'",
+                              (chat,ref['repair'],ref['generation_id'])).fetchone()
+            if not failed or not failed['html_failure']:
+                raise ValueError('The failed HTML attempt is no longer available.')
+            repair=json.loads(failed['html_failure'])
+            return repair['source'],repair,f"draft:{ref['repair']}:{html_edit.code_revision(ref['generation_id'])}"
+        source,version=read_html_block(db,chat,ref)
+        return source,None,version
+
+def read_html_runtime_errors(db,chat,version):
+    seq,_,_,_=html_edit.block_coordinates(version)
+    row=db.execute('SELECT diagnostics FROM html_runtime_errors WHERE chat=? AND seq=? AND block_id=?',(chat,seq,version)).fetchone()
+    return json.loads(row['diagnostics']) if row else []
+
+def html_runtime_errors(chat,version):
+    with connect() as db:
+        return read_html_runtime_errors(db,chat,version)
+
+def save_html_runtime_errors(db,chat,version,reports):
+    seq,_,_,_=html_edit.block_coordinates(version)
+    source,_=read_html_block(db,chat,{'block_id':version})
+    saved=read_html_runtime_errors(db,chat,version)
+    for diagnostic in html_edit.runtime_diagnostics(source,reports):
+        if diagnostic not in saved and len(saved)<html_edit.MAX_RUNTIME_ERRORS:saved.append(diagnostic)
+    if saved:
+        db.execute("""INSERT INTO html_runtime_errors(chat,seq,block_id,diagnostics) VALUES(?,?,?,?)
+            ON CONFLICT(chat,seq,block_id) DO UPDATE SET diagnostics=excluded.diagnostics""",
+            (chat,seq,version,json.dumps(saved,ensure_ascii=False)))
+
 def mutate(op,d,authoritative=False):
     chat=ident(d['chat'])
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
         from . import chat_sync
+        if op=='html-diagnostics':
+            save_html_runtime_errors(db,chat,d['block_id'],d['diagnostics'])
+            return {}
         if op in ('begin','delete') and chat_sync.get(chat):raise ValueError('This chat is generating on another device.')
         current=db.execute('SELECT updated FROM chats WHERE id=?',(chat,)).fetchone()
         revision=current[0] if current else None
@@ -174,8 +266,26 @@ def mutate(op,d,authoritative=False):
             if d.get('mode')=='append':
                 latest=db.execute('SELECT COALESCE(max(seq),0) FROM turns WHERE chat=?',(chat,)).fetchone()[0]
                 if seq!=latest+1:raise ValueError('Chat changed on another device. Your message was not sent. Try again.')
-            if d.get('mode')=='replace' and not db.execute('SELECT 1 FROM turns WHERE chat=? AND seq=?',(chat,seq)).fetchone():
-                raise ValueError('Message no longer exists.')
+            reference=None
+            if d.get('mode')=='replace':
+                previous=db.execute('SELECT html_edit FROM turns WHERE chat=? AND seq=?',(chat,seq)).fetchone()
+                if not previous:raise ValueError('Message no longer exists.')
+                reference=previous['html_edit']
+            elif d.get('html_edit') is not None:
+                if d.get('mode')!='append':raise ValueError('HTML edits must append a new message.')
+                target=d['html_edit']
+                if isinstance(target,dict) and set(target)=={'repair','generation_id'}:
+                    failed_seq=seqnum(target['repair'])
+                    generation_id=ident(target['generation_id'])
+                    failed=db.execute("SELECT 1 FROM turns WHERE chat=? AND seq=? AND generation_id=? AND status='error' AND html_failure IS NOT NULL",
+                                      (chat,failed_seq,generation_id)).fetchone()
+                    if failed_seq>=seq or not failed:
+                        raise ValueError('The failed HTML attempt is no longer available.')
+                    reference=json.dumps({'repair':failed_seq,'generation_id':generation_id})
+                else:
+                    reference=html_edit_reference(target,seq)
+                    if d.get('runtime_diagnostics') is not None and 'block_id' in target:
+                        save_html_runtime_errors(db,chat,target['block_id'],d['runtime_diagnostics'])
             prepared=documents.prepare(value)
             title=' '.join(text.split())[:70] or (prepared[0][1][:70] if prepared else 'Attachment')
             db.execute('INSERT OR IGNORE INTO chats VALUES(?,?,?)',(chat,title,time.time()))
@@ -183,17 +293,22 @@ def mutate(op,d,authoritative=False):
             db.execute('DELETE FROM turns WHERE chat=? AND seq>?',(chat,seq))
             db.execute('DELETE FROM generated_images WHERE chat=? AND seq=?',(chat,seq))
             db.execute('DELETE FROM shell_runs WHERE chat=? AND seq=?',(chat,seq))
-            db.execute("""INSERT INTO turns(chat,seq,text,content,files,generation_id) VALUES(?,?,?,?,?,?)
+            db.execute('DELETE FROM html_runtime_errors WHERE chat=? AND seq=?',(chat,seq))
+            db.execute("""INSERT INTO turns(chat,seq,text,content,files,generation_id,html_edit) VALUES(?,?,?,?,?,?,?)
                  ON CONFLICT(chat,seq) DO UPDATE SET text=excluded.text,content=excluded.content,files=excluded.files,
-                 answer='',thinking='',status='pending',generation_stats=NULL,thinking_boundaries=NULL,timeline=NULL,generation_id=excluded.generation_id""",(chat,seq,text,json.dumps(text,ensure_ascii=False),json.dumps(files,ensure_ascii=False),owner))
+                 answer='',thinking='',status='pending',generation_stats=NULL,thinking_boundaries=NULL,timeline=NULL,
+                 generation_id=excluded.generation_id,html_edit=excluded.html_edit,html_failure=NULL,html_change=NULL,tool_context=NULL""",(chat,seq,text,json.dumps(text,ensure_ascii=False),json.dumps(files,ensure_ascii=False),owner,reference))
             value=documents.store(db,chat,seq,value,prepared)
             value=attachment_store.store(db,chat,seq,value)
             db.execute('UPDATE turns SET content=? WHERE chat=? AND seq=?',(json.dumps(value,ensure_ascii=False),chat,seq))
             attachment_store.collect(db)
+            revision=time.time()
+            db.execute('UPDATE chats SET updated=? WHERE id=?',(revision,chat))
+            return {'revision':revision,'code_revision':html_edit.code_revision(owner)}
         elif op=='finish':
             state=d['status']
             if state not in ('complete','stopped','error'): raise ValueError('Invalid status')
-            row=db.execute('SELECT generation_id,status FROM turns WHERE chat=? AND seq=?',(chat,seq)).fetchone()
+            row=db.execute('SELECT generation_id,status,html_edit FROM turns WHERE chat=? AND seq=?',(chat,seq)).fetchone()
             if not row or row[0]!=d.get('generation_id'):raise ValueError('Message was changed on another device.')
             if row[1]!='pending' and row[0] is not None:return {'revision':revision}
             live=chat_sync.get(chat)
@@ -209,8 +324,13 @@ def mutate(op,d,authoritative=False):
                 metrics=None;boundaries=[];timeline=None
                 if state=='error' and not answer and not thinking and isinstance(d.get('error'),str):
                     timeline=[{'id':1,'kind':'error','message':d['error'][:4000]}]
-            db.execute('UPDATE turns SET answer=?,thinking=?,status=?,generation_stats=?,thinking_boundaries=?,timeline=? WHERE chat=? AND seq=?',
-                       (answer,thinking,state,json.dumps(metrics) if metrics else None,json.dumps(boundaries) if boundaries else None,json.dumps(timeline,ensure_ascii=False) if timeline is not None else None,chat,seq))
+            failure=d.get('html_failure') if authoritative and state=='error' else None
+            change=d.get('html_change') if authoritative else None
+            if row['html_edit'] and timeline:
+                answer=html_edit.redact_echoes(answer,timeline)
+            tool_context=d.get('tool_context') if authoritative else None
+            db.execute('UPDATE turns SET answer=?,thinking=?,status=?,generation_stats=?,thinking_boundaries=?,timeline=?,html_failure=?,html_change=?,tool_context=? WHERE chat=? AND seq=?',
+                       (answer,thinking,state,json.dumps(metrics) if metrics else None,json.dumps(boundaries) if boundaries else None,json.dumps(timeline,ensure_ascii=False) if timeline is not None else None,json.dumps(failure,ensure_ascii=False) if failure is not None else None,json.dumps(change,ensure_ascii=False) if change is not None else None,tool_context,chat,seq))
         else: raise ValueError('Unknown operation')
         revision=time.time()
         db.execute('UPDATE chats SET updated=? WHERE id=?',(revision,chat))

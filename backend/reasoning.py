@@ -76,20 +76,31 @@ def gguf_metadata(identity):
 def template_support(template):
     return isinstance(template,str) and any(x in template for x in _MARKERS)
 
+def template_efforts(template):
+    if not isinstance(template,str) or 'reasoning_effort' not in template:return []
+    # Some templates reject values outside a literal tuple/list instead of
+    # dispatching through an effort map.
+    guard=re.search(r"""\{%[-+]?\s*(?:if|elif)\b[^%]*?\breasoning_effort\s+not\s+in\s*
+                     (?:\(([^()]*)\)|\[([^\[\]]*)\])\s*[-+]?%\}\s*
+                     \{\{[-+]?\s*raise_exception\s*\(""",template,re.X)
+    if guard:
+        items=(guard[1] if guard[1] is not None else guard[2]).strip().removesuffix(',').split(',')
+        values=[re.fullmatch(r"""(['"])([a-z]+)\1""",item.strip()) for item in items]
+        if all(values):
+            declared={value[2] for value in values}
+            return [level for level in NATIVE if level in declared]
+    match=re.search(r"\bset\s+effort_map\s*=\s*\{([^{}]+)\}",template)
+    if not match:return []
+    entries=dict(re.findall(r"""['"]([a-z]+)['"]\s*:\s*([0-9.]+)""",match[1]))
+    return [level for level in NATIVE
+            if level in entries and not (level=='xhigh' and entries.get('max')==entries[level])]
+
 def metadata_caps(key):
     model,projector=key
     meta=gguf_metadata(model)
     templates=[v for k,v in meta.items() if k.startswith('tokenizer.chat_template')]
     supported=True if any(template_support(t) for t in templates) else None
-    levels=[]
-    # A literal effort_map is evidence of named levels, not a guess from the model name.
-    for template in templates:
-        if not isinstance(template,str) or 'reasoning_effort' not in template:continue
-        match=re.search(r"\bset\s+effort_map\s*=\s*\{([^{}]+)\}",template)
-        if match:
-            entries=dict(re.findall(r"""['"]([a-z]+)['"]\s*:\s*([0-9.]+)""",match[1]))
-            levels=[x for x in NATIVE if x in entries and not (x=='xhigh' and entries.get('max')==entries[x])]
-            if levels:break
+    levels=next((levels for template in templates if (levels:=template_efforts(template))),[])
     media=gguf_metadata(projector)
     return {'native':levels,'supported':supported,
             'vision':media.get('clip.has_vision_encoder') if projector else False,
@@ -99,17 +110,21 @@ def metadata_caps(key):
 def revision(config):
     return hashlib.sha256(json.dumps(config,sort_keys=True).encode()).hexdigest()
 
-def capabilities(config,port,process=None):
+def capabilities(config,port,process=None,*,refresh=False):
     key=(file_identity(config['model']),file_identity(config.get('mmproj','')))
     with _lock:
         previous=_cache.get(key)
         result=dict(previous[1]) if previous else metadata_caps(key)
-        if process is not None and process.poll() is None and (previous is None or previous[0]!=process.pid):
+        if process is not None and process.poll() is None and (refresh or previous is None or previous[0]!=process.pid):
             try:
                 with urllib.request.urlopen(f'http://127.0.0.1:{port}/props',timeout=2) as r:
                     props=json.load(r)
                 caps=props.get('chat_template_caps') or {}
-                levels=[x for x in (caps.get('reasoning_effort_levels') or []) if x in NATIVE]
+                template=props.get('chat_template_tool_use') or props.get('chat_template')
+                reported=caps.get('reasoning_effort_levels') or []
+                declared=template_efforts(template) if template else (metadata_caps(key)['native'] if not reported else [])
+                rejected=caps.get('reasoning_effort_rejected') or []
+                levels=[level for level in NATIVE if level not in rejected and (level in reported or level in declared)]
                 supported=props.get('supports_thinking',caps.get('supports_thinking'))
                 if supported is None:
                     supported=props.get('has_reasoning',caps.get('supports_reasoning'))

@@ -1,12 +1,19 @@
 {
   "dependencies": {
     "@highlightjs/cdn-assets": "11.12.0",
+    "acorn": "8.19.0",
+    "css-tree": "3.2.1",
     "dompurify": "3.5.0",
     "katex": "0.19.1",
     "markdown-it": "15.0.3",
-    "markdown-it-texmath": "1.0.0"
+    "markdown-it-texmath": "1.0.0",
+    "parse5": "8.1.1"
   },
   "devDependencies": {
+    "esbuild": "0.28.2",
     "jsdom": "31.0.1"
+  },
+  "scripts": {
+    "build:html-tools": "esbuild html-tools.js --bundle --format=iife --global-name=QuantruHTML --minify --target=es2022 --legal-comments=none --banner:js=\"/* Generated from frontend-deps/html-tools.js. See LICENSE-quantru-html-tools.txt. */\" --outfile=../web/vendor/quantru-html-tools.js"
   }
 }

@@ -2,8 +2,8 @@
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import hashlib, os, http.client
-import json, urllib.request, urllib.error, threading, signal, time
-from backend import engine, settings, voice_capture, chat_history, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery
+import json, urllib.request, urllib.error, threading, signal, time, uuid
+from backend import engine, settings, voice_capture, chat_history, chat_tools, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery, html_edit
 from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parent / 'web'
@@ -81,6 +81,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Referrer-Policy','no-referrer')
         self.send_header('X-Content-Type-Options','nosniff')
+        if self.path=='/api/health':
+            self.send_header('X-Quantru-Model-Revision',reasoning.revision(config))
         super().end_headers()
 
     def json_response(self, status, data):
@@ -224,7 +226,7 @@ class Handler(SimpleHTTPRequestHandler):
         if self.command=='POST':
             if self.headers.get('Origin')!='http://'+host or self.headers.get_content_type()!='application/json':
                 self.send_error(403);return False
-            allowed=path.path in ('/v1/chat/completions','/api/chats/begin','/api/chats/finish','/api/chats/delete','/api/chats/rename','/api/shell/stop')
+            allowed=path.path in ('/v1/chat/completions','/api/chats/begin','/api/chats/finish','/api/chats/delete','/api/chats/rename','/api/chats/html-diagnostics','/api/shell/stop')
         else:
             allowed=(path.path in ('/','/index.html','/__version','/api/health','/api/reasoning','/api/image/status','/api/voice/status','/api/chats','/api/chats/page','/api/chats/content','/api/chats/media','/api/chats/generated-image','/api/chats/viewed-image','/api/chats/sync','/api/mobile/heartbeat') or
                 (not path.path.startswith('/api/') and self.static_allowed(path.path)))
@@ -270,10 +272,13 @@ class Handler(SimpleHTTPRequestHandler):
             origin=self.headers.get('Origin')
             if origin and origin!=f'http://{self.headers.get("Host")}':
                 return self.json_response(403,{'error':'Origin not allowed'})
+            if self.path=='/api/chats/html-diagnostics' and not origin:
+                return self.json_response(403,{'error':'Origin required'})
             try:
                 if self.headers.get_content_type()!='application/json': raise ValueError('Expected JSON')
                 n=int(self.headers.get('Content-Length','0'))
-                if not 0<n<=64*1024*1024: raise ValueError('Message too large')
+                maximum=16*1024 if self.path=='/api/chats/html-diagnostics' else 64*1024*1024
+                if not 0<n<=maximum: raise ValueError('Message too large')
                 result=chat_history.mutate(self.path.rsplit('/',1)[-1],json.loads(self.rfile.read(n)))
                 return self.json_response(200,result)
             except (ValueError,KeyError,TypeError,OSError) as e:
@@ -351,27 +356,33 @@ class Handler(SimpleHTTPRequestHandler):
                 chat_history.claim_generation(archive['chat'],archive['seq'],owner)
                 live_chat=archive['chat']
                 self.live_chat=live_chat
+            html_source,html_repair,html_version=chat_history.html_edit_job(live_chat,archive['seq']) if live_chat else (None,None,None)
             image_permission=payload.pop('image_tool',None)
             effort=payload.pop('reasoning_level',None)
             client_revision=payload.pop('model_revision',None)
             if client_revision is not None and client_revision!=reasoning.revision(current_config):effort='default'
             allow_shell=payload.pop('shell_tool',False)
             requested_id=payload.pop('shell_request_id',None)
+            payload.pop('html_reply_language',None)
             if not self.is_desktop():
                 if archive is None:raise ValueError('Archived chat required.')
                 payload={k:v for k,v in payload.items() if k=='stream'}
+            if html_source is not None:
+                allow_shell=False
+                image_permission=False
             if type(allow_shell) is not bool:raise ValueError('Invalid shell permission.')
+            if image_permission is not None and type(image_permission) is not bool:
+                raise ValueError('Invalid image tool permission.')
+            allow_image=archive is not None and (image_permission if image_permission is not None else image_generation.enabled(chat_history.user_text(archive['chat'],archive['seq'])))
             if allow_shell:
                 if archive is None or not self.shell_request_allowed():
                     chat_sync.event(live_chat,{'error':'Local shell authorization required.'})
                     return self.json_response(403,{'error':{'message':'Local shell authorization required.'}})
-                if image_permission:raise ValueError('Enable only one tool at a time.')
+                if allow_image:raise ValueError('Enable only one tool at a time.')
                 with state_lock:
                     if active_requests!=1:raise ValueError('Wait until other requests finish.')
                     session=shell_tool.register(requested_id)
                     shell_id=requested_id
-            if image_permission is not None and type(image_permission) is not bool:
-                raise ValueError('Invalid image tool permission.')
             for key in ('temperature','top_k','top_p','min_p','repeat_penalty','presence_penalty','frequency_penalty','seed'):
                 payload.setdefault(key,current_config[key])
             if current_config['max_tokens'] > 0:
@@ -381,18 +392,47 @@ class Handler(SimpleHTTPRequestHandler):
             kwargs.setdefault('enable_thinking',current_config['thinking'])
             if effort is not None:
                 reasoning.apply(payload,effort,reasoning.capabilities(current_config,engine.PORT,process),current_config)
-            allow_image=archive is not None and (image_permission if image_permission is not None else image_generation.enabled(chat_history.user_text(archive['chat'],archive['seq'])))
+            html_target=None
+            if html_version:
+                html_target={'version':html_version,'line_count':len(html_edit.source_lines(html_source))}
+                if html_repair:
+                    html_target['original_request']=html_repair['request']
+                    html_target.update(html_edit.diagnostic_context(html_source,html_repair['diagnostics']))
+                else:
+                    diagnostics=[]
+                    try:html_edit.validate(html_source)
+                    except html_edit.ValidationError as error:
+                        diagnostics.extend({'kind':'syntax',**item} for item in error.diagnostics)
+                    diagnostics.extend(chat_history.html_runtime_errors(live_chat,html_version))
+                    if diagnostics:
+                        html_target.update(html_edit.diagnostic_context(html_source,diagnostics))
+            tool_context=None
+            catalog=None
             if archive is not None:
-                payload['messages']=context_memory.build(archive['chat'],archive['seq'],current_config,engine.PORT,kwargs,allow_image_reference=allow_image)
+                if html_target is None and (payload.get('stream') or allow_shell or allow_image):
+                    supports_tools=context_memory.Engine(engine.PORT).supports_tools()
+                    if not supports_tools and (allow_shell or allow_image):
+                        raise ValueError('The loaded chat template does not support native tool calls.')
+                    if supports_tools:
+                        if allow_image:catalog=image_generation.reference_catalog(archive['chat'],archive['seq'])
+                        tool_context=chat_tools.turn_context(allow_shell,allow_image,catalog,archive['seq'])
+                        self.tool_context=tool_context
+                payload['messages']=context_memory.build(archive['chat'],archive['seq'],current_config,engine.PORT,kwargs,
+                    allow_image_reference=allow_image,html_target=html_target,tool_context=tool_context)
             if payload.get('stream'):payload['timings_per_token']=True
+            if html_source is not None:
+                original_request=html_repair['request'] if html_repair else chat_history.user_text(live_chat,archive['seq'])
+                return self.html_edit_chat(payload,archive,owner,html_source,html_version,html_repair,original_request,current_config['context'])
             if allow_shell:
                 return self.shell_chat(payload,archive,current_config,session)
             if allow_image:
-                return self.image_chat(payload,archive,current_config)
-            # Never expose the image tool without explicit permission in this turn.
-            payload.pop('tools',None)
-            payload.pop('tool_choice',None)
-            if archive is not None:
+                return self.image_chat(payload,archive,current_config,catalog)
+            if tool_context is not None:
+                payload.update(tools=chat_tools.TOOLS,tool_choice='auto')
+            else:
+                payload.pop('tools',None)
+                payload.pop('tool_choice',None)
+            if archive is not None and tool_context is None:
                 messages=payload['messages']
                 if messages and messages[0]['role']=='system':
                     messages[0]['content']=image_generation.UNAVAILABLE_INSTRUCTION+'\n'+shell_tool.OFF+'\n\n'+messages[0]['content']
@@ -414,6 +454,12 @@ class Handler(SimpleHTTPRequestHandler):
                         try:
                             chunk=json.loads(line[5:].strip())
                             if isinstance(chunk,dict):
+                                if tool_context is not None and any(
+                                    choice.get('finish_reason')=='tool_calls' or (choice.get('delta') or {}).get('tool_calls')
+                                    for choice in (chunk.get('choices') or [])
+                                ):
+                                    chunk={'error':{'message':'No tools are authorized for this turn.'}}
+                                    line=('data: '+json.dumps(chunk)+'\n\n').encode()
                                 stream_failed=bool(chunk.get('error'))
                                 metrics=stats.update(chunk)
                                 if metrics:chunk['generation_stats']=metrics;line=('data: '+json.dumps(chunk,ensure_ascii=False)+'\n').encode()
@@ -463,9 +509,237 @@ class Handler(SimpleHTTPRequestHandler):
                     if entry:
                         state='error' if entry['failed'] else 'complete' if entry['done'] else 'stopped'
                         chat_history.mutate('finish',{'chat':live_chat,'seq':entry['seq'],'generation_id':owner,
-                            'answer':entry['answer'],'thinking':entry['thinking'],'status':state,'generation_stats':entry.get('generation_stats')},authoritative=True)
+                            'answer':entry['answer'],'thinking':entry['thinking'],'status':state,'generation_stats':entry.get('generation_stats'),
+                            'html_failure':getattr(self,'html_failure',None),'html_change':getattr(self,'html_change',None),
+                            'tool_context':getattr(self,'tool_context',None)},authoritative=True)
                 except (ValueError,OSError) as e:print('Sync finish:',e,flush=True)
                 finally:chat_sync.finish(live_chat,owner)
+
+    def html_edit_chat(self,payload,archive,owner,source,version,repair,original_request,context):
+        live_chat=self.live_chat
+        tools=html_edit.TOOLS
+        counter=context_memory.Engine(engine.PORT,payload.get('chat_template_kwargs'))
+        base=[dict(message) for message in payload['messages']]
+        instruction=html_edit.INSTRUCTION+'\n'+image_generation.UNAVAILABLE_INSTRUCTION+'\n'+shell_tool.OFF
+        if base[0]['role']=='system':
+            base[0]['content']+='\n\n'+instruction
+        else:
+            base.insert(0,{'role':'system','content':instruction})
+        exchanges=[]
+        changes_in_turn=[]
+        compacted=False
+        round_number=0
+        expected_edit=bool(repair) or html_edit.explicit_edit_request(original_request)
+        read_succeeded=False
+        recover_read_used=False
+        recover_edit_used=False
+        required_tool=None
+        current,current_id=source,version
+        parent=repair.get('base_version',version) if repair else version
+        baseline=source
+        if repair and repair.get('base_version'):
+            with chat_history.connect() as db:
+                try:baseline,_=chat_history.read_html_block(db,live_chat,{'block_id':parent})
+                except ValueError:pass # Old repairs can outlive a stored reference.
+        failure=repair
+
+        def event_bytes(chunk,*,commit=True):
+            chat_sync.event(live_chat,chunk,commit=commit)
+            return ('data: '+json.dumps(chunk,ensure_ascii=False)+'\n\n').encode()
+
+        def send(chunk):
+            self.wfile.write(event_bytes(chunk))
+            self.wfile.flush()
+
+        def complete():
+            self.wfile.write(b'data: [DONE]\n\n')
+            self.wfile.flush()
+            chat_sync.event(live_chat,'[DONE]')
+
+        def report_failure(message):
+            self.html_failure=failure
+            send({'error':{'message':message},'html_edit_error':True,'html_repair_available':failure is not None})
+
+        self.send_response(200)
+        self.send_header('Content-Type','text/event-stream')
+        self.end_headers()
+        try:
+            stats=token_stats.TokenStats.for_engine(engine.PORT)
+            while True:
+                round_number+=1
+                round_tools=[required_tool] if required_tool is not None else tools
+                round_choice='required' if required_tool is not None else 'auto'
+                required_tool=None
+                while True:
+                    messages=base+context_memory.flatten(exchanges)
+                    if compacted:
+                        # The initial request names the original version. Keep
+                        # the current ID available if an old result was dropped.
+                        latest=dict(base[-1])
+                        state='Current HTML version for tools: '+current_id
+                        content=latest['content']
+                        latest['content']=content+'\n\n'+state if isinstance(content,str) else [*content,{'type':'text','text':state}]
+                        messages[len(base)-1]=latest
+                    input_tokens=counter.count(messages,round_tools)
+                    if input_tokens<=context-64:break
+                    first=next((i for i in range(1,len(base)-1) if base[i]['role']=='user'),None)
+                    if first is not None:
+                        next_user=next(i for i in range(first+1,len(base)) if base[i]['role']=='user')
+                        del base[first:next_user]
+                    elif len(exchanges)>1:
+                        exchanges.pop(0)
+                        compacted=True
+                    else:
+                        raise ValueError('The latest tool exchange exceeds the model context. Try a smaller excerpt or edit.')
+                limit=payload.get('max_tokens',-1)
+                output_limit=min(context-input_tokens,limit) if isinstance(limit,int) and limit>0 else context-input_tokens
+                request=dict(payload,messages=messages,tools=round_tools,tool_choice=round_choice,stream=True,
+                             max_tokens=output_limit,timings_per_token=True)
+                stats.next_round()
+                assistant=self.html_tool_round(request,stats,send,show_text=not expected_edit or bool(changes_in_turn))
+                calls=assistant.get('tool_calls',[])
+                if not calls:
+                    if expected_edit and not changes_in_turn:
+                        if not read_succeeded and not recover_read_used:
+                            required_tool=html_edit.READ_TOOL
+                            recover_read_used=True
+                            send({'html_edit_status':'Waiting for the model to read the selected HTML…'})
+                            continue
+                        if not recover_edit_used:
+                            required_tool=html_edit.EDIT_TOOL
+                            recover_edit_used=True
+                            send({'html_edit_status':'Waiting for the model to apply the edit…'})
+                            continue
+                        if failure is None:
+                            report_failure('The model ended without applying the requested HTML edit.')
+                            return
+                    if failure is not None:
+                        report_failure(str(html_edit.ValidationError(failure['diagnostics'])))
+                    else:
+                        complete()
+                    return
+                send({}) # Observe a disconnected client even during tool-only rounds.
+                exchange=[assistant]
+                for call_number,call in enumerate(calls,1):
+                    function=call['function']
+                    try:
+                        args=json.loads(function['arguments'])
+                        if not isinstance(args,dict) or args.get('version')!=current_id:
+                            raise ValueError('Use the currently available HTML version: '+current_id)
+                        tool_chars=min(8000,max(64,context//max(3,2*len(calls))))
+                        if function['name']==html_edit.SEARCH_NAME:
+                            result=html_edit.search_lines(current,args,max_chars=min(1600,tool_chars))
+                            result.update(status='ok',version=current_id,applied_edit=False)
+                            read_succeeded=read_succeeded or bool(result['matches'])
+                            send({'code_search':result})
+                        elif function['name']==html_edit.READ_NAME:
+                            result=html_edit.read_lines(current,args,max_chars=tool_chars)
+                            result.update(status='ok',version=current_id,applied_edit=False)
+                            read_succeeded=True
+                            send({'code_read':{key:result[key] for key in ('version','start_line','start_column','text')}})
+                        elif function['name']==html_edit.EDIT_NAME:
+                            if set(args)!={'version','edits'}:raise ValueError('Provide version and edits.')
+                            changed=html_edit.apply_edits(current,{'edits':args['edits']})
+                            changed=changed.replace('\r\n','\n').replace('\r','\n')
+                            try:
+                                html_edit.validate(changed)
+                            except html_edit.ValidationError as error:
+                                failure={'source':changed,'diagnostics':error.diagnostics,
+                                         'request':original_request,'base_version':parent}
+                                current,current_id=changed,f'{version}/draft-{round_number}-{call_number}'
+                                result={'status':'invalid','version':current_id,
+                                        **html_edit.diagnostic_context(changed,error.diagnostics)}
+                            else:
+                                chunk={'choices':[{'delta':{'content':html_edit.markdown_block(changed)}}],'html_result':True}
+                                output=event_bytes(chunk,commit=False)
+                                new_id=html_edit.block_id(archive['seq'],html_edit.code_revision(owner),
+                                                          chunk['timeline'][-1]['start'],0)
+                                changes=html_edit.change_details(baseline,changed)
+                                self.wfile.write(output)
+                                self.wfile.flush()
+                                chat_sync.event(live_chat,chunk)
+                                change={'previous_version':parent,'current_version':new_id,'changes':changes}
+                                self.html_change={**change,'earlier_edits':changes_in_turn.copy()} if changes_in_turn else change
+                                changes_in_turn.append(change)
+                                result={'status':'applied','version':new_id,**change,
+                                        'validation':'passed','already_shown_to_user':True}
+                                current,current_id=changed,new_id
+                                baseline,parent=changed,new_id
+                                failure=None
+                        else:
+                            raise ValueError('Tool unavailable.')
+                    except (ValueError,TypeError) as error:
+                        result={'status':'error','version':current_id,'message':str(error)}
+                    exchange.append({'role':'tool','tool_call_id':call['id'],'content':json.dumps(result,ensure_ascii=False)})
+                exchanges.append(exchange)
+        except (BrokenPipeError,ConnectionResetError,InterruptedError):
+            pass
+        except (OSError,ValueError,RuntimeError,AttributeError,IndexError,KeyError,TypeError,http.client.HTTPException) as error:
+            if isinstance(error,urllib.error.HTTPError):
+                error.close()
+                message='The model rejected the HTML edit. Check tool support and context length.'
+            else:
+                message=str(error) if isinstance(error,(ValueError,RuntimeError)) else 'The HTML edit stream could not be completed.'
+            if changes_in_turn and failure is None:
+                send({'choices':[{'delta':{'content':'The HTML passed validation. The model could not finish its reply.'}}]})
+                complete()
+            else:report_failure(message)
+
+    def html_tool_round(self,request,stats,send,*,show_text=True):
+        req=urllib.request.Request(f'http://127.0.0.1:{engine.PORT}/v1/chat/completions',
+            data=json.dumps(request).encode(),headers={'Content-Type':'application/json'})
+        calls={}
+        text=[]
+        thought=[]
+        argument_size=0
+        finish=None
+        done=False
+        with urllib.request.urlopen(req,timeout=300) as response:
+            for line in read_model_stream(response):
+                if not line.startswith(b'data:'):continue
+                raw=line[5:].strip()
+                if raw==b'[DONE]':
+                    done=True
+                    break
+                if not raw:continue
+                chunk=json.loads(raw)
+                if chunk.get('error'):raise RuntimeError('The model could not continue the HTML edit.')
+                metrics=stats.update(chunk)
+                if metrics:send({'generation_stats':metrics})
+                choices=chunk.get('choices') or []
+                if not choices:continue
+                choice=choices[0]
+                delta=choice.get('delta') or {}
+                visible={key:delta[key] for key in ('content','reasoning_content') if isinstance(delta.get(key),str) and delta[key]}
+                if visible:
+                    text.append(visible.get('content',''))
+                    thought.append(visible.get('reasoning_content',''))
+                    if show_text:
+                        send({'choices':[{'delta':visible}]})
+                    elif visible.get('reasoning_content'):
+                        send({'choices':[{'delta':{'reasoning_content':visible['reasoning_content']}}]})
+                for call in delta.get('tool_calls') or []:
+                    fn=calls.setdefault(call.get('index',0),{'id':'','name':'','arguments':[]})
+                    fn['id']+=call.get('id') or ''
+                    part=call.get('function') or {}
+                    fn['name']+=part.get('name') or ''
+                    args=part.get('arguments') or ''
+                    argument_size+=1+len(args)+len(part.get('name') or '')+len(call.get('id') or '')
+                    if argument_size>4*html_edit.MAX_HTML_BYTES:
+                        raise ValueError('The model sent too many arguments for this HTML edit.')
+                    fn['arguments'].append(args)
+                finish=choice.get('finish_reason') or finish
+        if not done or not finish or (finish=='tool_calls')!=bool(calls):
+            raise RuntimeError('The model ended before the HTML edit response was complete.')
+        assistant={'role':'assistant','content':''.join(text)}
+        if thought:assistant['reasoning_content']=''.join(thought)
+        if calls:
+            assistant['tool_calls']=[
+                {'id':fn['id'] or uuid.uuid4().hex[:12],'type':'function',
+                 'function':{'name':fn['name'],'arguments':''.join(fn['arguments'])}}
+                for _,fn in sorted(calls.items())
+            ]
+        return assistant
 
     def shell_chat(self,payload,archive,current_config,session):
         import uuid
@@ -482,10 +756,6 @@ class Handler(SimpleHTTPRequestHandler):
         messages=[dict(m) for m in payload['messages']]
         counter=context_memory.Engine(engine.PORT,payload.get('chat_template_kwargs'))
         vision=counter.has_vision()
-        instruction=shell_tool.INSTRUCTION+'\n'+shell_tool.GALLERY_RESULTS_INSTRUCTION+'\n'+image_generation.UNAVAILABLE_INSTRUCTION+'\n'+(shell_tool.VIEW_INSTRUCTION if vision else shell_tool.NO_VISION_INSTRUCTION)
-        if messages and messages[0]['role']=='system':
-            messages[0]['content']=instruction+'\n\n'+messages[0]['content']
-        else:messages.insert(0,{'role':'system','content':instruction})
         base=messages[:]
         rounds=[]
         stats=token_stats.TokenStats.for_engine(engine.PORT)
@@ -493,7 +763,7 @@ class Handler(SimpleHTTPRequestHandler):
         last_boundary=0
         pending_views={}
         chat,seq=archive['chat'],archive['seq']
-        tools=[shell_tool.TOOL,shell_tool.GALLERY_RESULTS_TOOL]+([shell_tool.VIEW_TOOL,shell_tool.GALLERY_TOOL] if vision else [])
+        tools=chat_tools.TOOLS
         budget=current_config['context']-min(512,max(128,current_config['context']//4))
         try:
             while True:
@@ -721,7 +991,7 @@ class Handler(SimpleHTTPRequestHandler):
             for step in pending_views:
                 chat_history.finish_shell(chat,seq,step,'',None,'stopped' if session.cancelled.is_set() else 'error')
 
-    def image_chat(self,payload,archive,current_config):
+    def image_chat(self,payload,archive,current_config,catalog=None):
         global process,image_busy
         with state_lock:
             if active_requests!=1 or image_busy or voice_capture.session:
@@ -737,21 +1007,14 @@ class Handler(SimpleHTTPRequestHandler):
         def status(text):
             send_event(image_status=text)
         try:
-            if not image_generation.available():
-                chat_sync.event(getattr(self,'live_chat',None),{'error':'Image backend unavailable.'})
-                return self.json_response(503,{'error':{'message':'Image backend unavailable.'}})
             self.send_response(200)
             self.send_header('Content-Type','text/event-stream')
             self.end_headers()
             headers_sent=True
             plan=dict(payload)
             messages=[dict(x) for x in payload['messages']]
-            catalog=image_generation.reference_catalog(archive['chat'],archive['seq'])
-            instruction=image_generation.INSTRUCTION+'\n'+shell_tool.OFF+'\n\n'+image_generation.reference_instruction(catalog,archive['seq'])
-            if messages and messages[0]['role']=='system':
-                messages[0]['content']=instruction+'\n\n'+messages[0]['content']
-            else:messages.insert(0,{'role':'system','content':instruction})
-            plan.update(messages=messages,tools=[image_generation.TOOL],tool_choice='auto',stream=True)
+            if catalog is None:catalog=image_generation.reference_catalog(archive['chat'],archive['seq'])
+            plan.update(messages=messages,tools=chat_tools.TOOLS,tool_choice='auto',stream=True)
             # The normal chat completion decides whether to call the tool.
             # Preserve the user's thinking and sampling settings; relay text
             # and reasoning as they arrive, and collect native tool deltas.
@@ -759,6 +1022,7 @@ class Handler(SimpleHTTPRequestHandler):
             finish=None
             saw_done=False
             visible_text=''
+            thought=''
             stats=token_stats.TokenStats.for_engine(engine.PORT)
             req=urllib.request.Request(f'http://127.0.0.1:{engine.PORT}/v1/chat/completions',
                 data=json.dumps(plan).encode(),headers={'Content-Type':'application/json'})
@@ -777,33 +1041,64 @@ class Handler(SimpleHTTPRequestHandler):
                     delta=choice.get('delta') or {}
                     visible={k:delta[k] for k in ('content','reasoning_content') if delta.get(k)}
                     visible_text+=delta.get('content') or ''
+                    thought+=delta.get('reasoning_content') or ''
                     if visible:send_event(visible)
                     for call in delta.get('tool_calls') or []:
                         index=call.get('index',0)
-                        fn=calls.setdefault(index,{'name':'','arguments':''})
+                        fn=calls.setdefault(index,{'id':'','name':'','arguments':''})
+                        fn['id']+=call.get('id') or ''
                         for key,value in (call.get('function') or {}).items():
                             if key in fn and isinstance(value,str):fn[key]+=value
                     finish=choice.get('finish_reason') or finish
             if not saw_done or not finish:raise RuntimeError('Model stream ended before completion.')
             if finish=='tool_calls' and not calls:raise RuntimeError('Missing image tool call.')
             if calls and finish=='tool_calls':
+                if any(call['name']!='generate_image' for call in calls.values()):
+                    raise ValueError('This turn only permits the image generation tool.')
+                if not image_generation.available():raise RuntimeError('Image backend unavailable.')
                 fn=calls[min(calls)]
-                if fn['name']!='generate_image':raise ValueError('Unexpected tool.')
                 args=json.loads(fn['arguments'])
                 references=image_generation.read_references(archive['chat'],args.get('reference_ids',[]),catalog)
+                counter=context_memory.Engine(engine.PORT,payload.get('chat_template_kwargs'))
+                inspect=counter.has_vision()
                 send_event(image_tool_call=True)
                 status('Loading image model…')
                 stop_engine(process)
                 process=None
-                try:
-                    png=image_generation.generate(args,status,references)
+                png=None
+                stored=False
+                def publish():
+                    nonlocal stored
+                    if stored:return
                     chat_history.store_image(archive['chat'],archive['seq'],png,args['prompt'])
+                    stored=True
                     send_event(image_generated=True,image_prompt=args['prompt'])
+                try:
+                    try:
+                        png=image_generation.generate(args,status,references)
+                        if not inspect:publish()
+                    finally:
+                        # Restore the chat model on success, error and cancellation.
+                        try:status('Restoring chat model…')
+                        except (BrokenPipeError,ConnectionResetError):pass
+                        process=engine.start(current_config,check_updates=False)
+                    if inspect:
+                        status('Inspecting generated image…')
+                        try:
+                            assistant={'role':'assistant','content':visible_text,'tool_calls':[{
+                                'id':fn['id'] or uuid.uuid4().hex[:12],'type':'function','function':{
+                                    'name':fn['name'],'arguments':fn['arguments']}}]}
+                            if thought:assistant['reasoning_content']=thought
+                            self.inspect_generated_image(payload,messages,assistant,png,current_config['context'],counter,stats,send_event,publish)
+                        except (BrokenPipeError,ConnectionResetError):
+                            raise
+                        except (OSError,ValueError,RuntimeError,TypeError,KeyError,IndexError,http.client.HTTPException) as error:
+                            if isinstance(error,urllib.error.HTTPError):error.close()
+                            print('Image inspection:',type(error).__name__,flush=True)
+                            publish()
+                            send_event({'content':'The model could not finish inspecting the generated image.'})
                 finally:
-                    # Restore the chat model on success, error and cancellation.
-                    try:status('Restoring chat model…')
-                    except (BrokenPipeError,ConnectionResetError):pass
-                    process=engine.start(current_config,check_updates=False)
+                    if png is not None and not stored:publish()
             elif calls:
                 raise RuntimeError('The model did not complete its image tool call.')
             elif context_memory.IMAGE_MARKER.search(visible_text):
@@ -820,6 +1115,49 @@ class Handler(SimpleHTTPRequestHandler):
             else:self.json_response(500,{'error':{'message':str(e)}})
         finally:
             with state_lock:image_busy=False
+
+    def inspect_generated_image(self,payload,messages,assistant,png,context,counter,stats,send_event,publish):
+        tool=image_generation.TOOL
+        result={'role':'tool','tool_call_id':assistant['tool_calls'][0]['id'],
+                'content':image_generation.inspection_content(png)}
+        base=messages[:]
+        completion=[assistant,result]
+        while len(base)>2 and counter.count(base+completion,[tool])>context-128:
+            # Drop an entire older turn, keeping the system instructions and
+            # the user's current request alongside the new visual result.
+            next_user=next(i for i in range(2,len(base)) if base[i]['role']=='user')
+            del base[1:next_user]
+        limit=payload.get('max_tokens',-1)
+        limit=min(limit,512) if isinstance(limit,int) and limit>0 else 512
+        data=dict(payload,messages=base+completion,tools=[tool],tool_choice='none',
+                  stream=True,max_tokens=limit,timings_per_token=True)
+        req=urllib.request.Request(f'http://127.0.0.1:{engine.PORT}/v1/chat/completions',
+            data=json.dumps(data,ensure_ascii=False).encode(),headers={'Content-Type':'application/json'})
+        stats.next_round()
+        finish=None
+        with urllib.request.urlopen(req,timeout=90) as response:
+            for line in read_model_stream(response):
+                if not line.startswith(b'data:'):continue
+                raw=line[5:].strip()
+                if raw==b'[DONE]':
+                    if finish in ('stop','length'):return
+                    break
+                if not raw:continue
+                chunk=json.loads(raw)
+                if chunk.get('error'):break
+                metrics=stats.update(chunk)
+                if metrics:send_event(generation_stats=metrics)
+                choices=chunk.get('choices') or []
+                if not choices:continue
+                choice=choices[0]
+                delta=choice.get('delta') or {}
+                if delta.get('tool_calls'):break
+                visible={key:delta[key] for key in ('content','reasoning_content') if delta.get(key)}
+                if visible:
+                    publish()
+                    send_event(visible)
+                finish=choice.get('finish_reason') or finish
+        raise RuntimeError('The model did not finish inspecting the image.')
 
     def do_GET(self):
         if not self.request_allowed():return
@@ -889,7 +1227,7 @@ class Handler(SimpleHTTPRequestHandler):
             with state_lock: return self.json_response(200,settings_info())
         if self.path == '/api/reasoning':
             with state_lock:
-                result=reasoning.capabilities(config,engine.PORT,None if loading or image_busy or sleeping else process)
+                result=reasoning.capabilities(config,engine.PORT,None if loading or image_busy or sleeping else process,refresh=True)
             return self.json_response(200,result)
         if self.path == '/api/health':
             with state_lock:
