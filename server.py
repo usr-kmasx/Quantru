@@ -3,7 +3,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import hashlib, os, http.client
 import json, urllib.request, urllib.error, threading, signal, time, uuid
-from backend import engine, settings, voice_capture, chat_history, chat_tools, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery, html_edit
+from backend import engine, llama_client, llama_options, settings, voice_capture, chat_history, chat_tools, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery, html_edit
 from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parent / 'web'
@@ -49,7 +49,7 @@ def unload_if_idle():
         try:
             stop_engine(process)
             process = None
-            engine.active_profile = None
+            engine.clear_active()
             sleeping = True
             print('Chat model unloaded after inactivity.', flush=True)
             return True
@@ -66,10 +66,17 @@ def idle_loop():
 
 def settings_info():
     version = engine.current()
+    try:
+        options=llama_options.catalog(version)
+        catalog_error=None if options else 'The llama.cpp options are unavailable until the engine is installed.'
+    except RuntimeError as error:
+        options=[]
+        catalog_error=str(error)
     return {'config': config, 'defaults': settings.DEFAULTS,
             'runtime': sorted(settings.RUNTIME),
             'version': version.name if version else None,
             'profile': engine.active_profile,
+            'advanced_options':options,'advanced_error':catalog_error,
             'loading': loading}
 
 
@@ -102,15 +109,27 @@ class Handler(SimpleHTTPRequestHandler):
             return self.json_response(415, {'error':'Expected JSON'})
         try:
             length = int(self.headers.get('Content-Length','0'))
-            if not 0 < length <= 65536: raise ValueError('Invalid payload size')
-            candidate = settings.validate(json.loads(self.rfile.read(length)))
+            if not 0 < length <= 524288: raise ValueError('Invalid payload size')
+            updates = json.loads(self.rfile.read(length))
         except (ValueError, TypeError, OSError) as e:
             return self.json_response(400, {'error':str(e)})
         with state_lock:
             if loading or active_requests or voice_capture.session:
                 return self.json_response(409, {'error':'Wait until generation or loading finishes.'})
             old = config
-            changed = {k for k in candidate if candidate[k] != old[k]}
+            try:
+                candidate=settings.profile_candidate(old,updates)
+                if settings.advanced_enabled(candidate):
+                    options=llama_options.catalog(engine.current())
+                    if not options:raise ValueError('The llama.cpp options are unavailable until the engine is installed.')
+                    overrides=llama_options.validate_overrides(candidate['advanced']['overrides'],options)
+                    llama_client.from_overrides(overrides,os.environ,engine.ROOT)
+                    if missing:=settings.missing_paths(candidate):
+                        raise ValueError('Model files unavailable: '+', '.join(missing))
+                    candidate['advanced']['overrides']=overrides
+            except (ValueError,TypeError,OSError,RuntimeError) as error:
+                return self.json_response(400, {'error':str(error)})
+            changed = {k for k in candidate if candidate[k] != old.get(k)}
             restart = bool(changed - settings.RUNTIME)
             if not restart or sleeping:
                 try:
@@ -118,12 +137,12 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.json_response(200, settings_info())
                 except OSError as e:
                     return self.json_response(500, {'error':str(e)})
-            if not candidate['model']:
+            if not settings.configured(candidate):
                 try:
                     config = settings.save(candidate)
                     stop_engine(process)
                     process = None
-                    engine.active_profile = None
+                    engine.clear_active()
                     sleeping = True
                     return self.json_response(200, settings_info())
                 except OSError as e:
@@ -295,7 +314,7 @@ class Handler(SimpleHTTPRequestHandler):
         with state_lock:
             if loading or image_busy or shell_tool.sessions or voice_capture.session:
                 return self.json_response(503, {'error':{'message':'Model is busy or loading.'}})
-            if not config['model']:
+            if not settings.configured(config):
                 return self.json_response(409, {'error':{'message':'Choose a chat model in llama.cpp settings first.'}})
             wake = sleeping or process is None or process.poll() is not None
             if wake:
@@ -383,15 +402,18 @@ class Handler(SimpleHTTPRequestHandler):
                     if active_requests!=1:raise ValueError('Wait until other requests finish.')
                     session=shell_tool.register(requested_id)
                     shell_id=requested_id
-            for key in ('temperature','top_k','top_p','min_p','repeat_penalty','presence_penalty','frequency_penalty','seed'):
-                payload.setdefault(key,current_config[key])
-            if current_config['max_tokens'] > 0:
-                payload.setdefault('max_tokens',current_config['max_tokens'])
-            payload.setdefault('cache_prompt',current_config['cache_prompt'])
-            kwargs = payload.setdefault('chat_template_kwargs', {})
-            kwargs.setdefault('enable_thinking',current_config['thinking'])
+            if settings.advanced_enabled(current_config):
+                current_config=engine.effective_config(current_config)
+            else:
+                for key in ('temperature','top_k','top_p','min_p','repeat_penalty','presence_penalty','frequency_penalty','seed'):
+                    payload.setdefault(key,current_config[key])
+                if current_config['max_tokens'] > 0:
+                    payload.setdefault('max_tokens',current_config['max_tokens'])
+                payload.setdefault('cache_prompt',current_config['cache_prompt'])
+                payload.setdefault('chat_template_kwargs', {}).setdefault('enable_thinking',current_config['thinking'])
             if effort is not None:
-                reasoning.apply(payload,effort,reasoning.capabilities(current_config,engine.PORT,process),current_config)
+                reasoning.apply(payload,effort,reasoning.capabilities(current_config,engine.connection(),process),current_config)
+            kwargs=payload.get('chat_template_kwargs')
             html_target=None
             if html_version:
                 html_target={'version':html_version,'line_count':len(html_edit.source_lines(html_source))}
@@ -410,14 +432,14 @@ class Handler(SimpleHTTPRequestHandler):
             catalog=None
             if archive is not None:
                 if html_target is None and (payload.get('stream') or allow_shell or allow_image):
-                    supports_tools=context_memory.Engine(engine.PORT).supports_tools()
+                    supports_tools=context_memory.Engine(engine.connection()).supports_tools()
                     if not supports_tools and (allow_shell or allow_image):
                         raise ValueError('The loaded chat template does not support native tool calls.')
                     if supports_tools:
                         if allow_image:catalog=image_generation.reference_catalog(archive['chat'],archive['seq'])
                         tool_context=chat_tools.turn_context(allow_shell,allow_image,catalog,archive['seq'])
                         self.tool_context=tool_context
-                payload['messages']=context_memory.build(archive['chat'],archive['seq'],current_config,engine.PORT,kwargs,
+                payload['messages']=context_memory.build(archive['chat'],archive['seq'],current_config,engine.connection(),kwargs,
                     allow_image_reference=allow_image,html_target=html_target,tool_context=tool_context)
             if payload.get('stream'):payload['timings_per_token']=True
             if html_source is not None:
@@ -438,10 +460,8 @@ class Handler(SimpleHTTPRequestHandler):
                     messages[0]['content']=image_generation.UNAVAILABLE_INSTRUCTION+'\n'+shell_tool.OFF+'\n\n'+messages[0]['content']
                 else:
                     messages.insert(0,{'role':'system','content':image_generation.UNAVAILABLE_INSTRUCTION+'\n'+shell_tool.OFF})
-            data = json.dumps(payload).encode()
-            req = urllib.request.Request(f'http://127.0.0.1:{engine.PORT}/v1/chat/completions', data=data, headers={'Content-Type':'application/json'})
-            stats=token_stats.TokenStats.for_engine(engine.PORT) if payload.get('stream') else token_stats.TokenStats()
-            with urllib.request.urlopen(req, timeout=300) as response:
+            stats=token_stats.TokenStats.for_engine(engine.connection()) if payload.get('stream') else token_stats.TokenStats()
+            with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',payload,timeout=300) as response:
                 self.send_response(response.status)
                 self.send_header('Content-Type', response.headers.get('Content-Type','application/json'))
                 self.end_headers()
@@ -518,7 +538,7 @@ class Handler(SimpleHTTPRequestHandler):
     def html_edit_chat(self,payload,archive,owner,source,version,repair,original_request,context):
         live_chat=self.live_chat
         tools=html_edit.TOOLS
-        counter=context_memory.Engine(engine.PORT,payload.get('chat_template_kwargs'))
+        counter=context_memory.Engine(engine.connection(),payload.get('chat_template_kwargs'))
         base=[dict(message) for message in payload['messages']]
         instruction=html_edit.INSTRUCTION+'\n'+image_generation.UNAVAILABLE_INSTRUCTION+'\n'+shell_tool.OFF
         if base[0]['role']=='system':
@@ -564,7 +584,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header('Content-Type','text/event-stream')
         self.end_headers()
         try:
-            stats=token_stats.TokenStats.for_engine(engine.PORT)
+            stats=token_stats.TokenStats.for_engine(engine.connection())
             while True:
                 round_number+=1
                 round_tools=[required_tool] if required_tool is not None else tools
@@ -686,15 +706,13 @@ class Handler(SimpleHTTPRequestHandler):
             else:report_failure(message)
 
     def html_tool_round(self,request,stats,send,*,show_text=True):
-        req=urllib.request.Request(f'http://127.0.0.1:{engine.PORT}/v1/chat/completions',
-            data=json.dumps(request).encode(),headers={'Content-Type':'application/json'})
         calls={}
         text=[]
         thought=[]
         argument_size=0
         finish=None
         done=False
-        with urllib.request.urlopen(req,timeout=300) as response:
+        with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',request,timeout=300) as response:
             for line in read_model_stream(response):
                 if not line.startswith(b'data:'):continue
                 raw=line[5:].strip()
@@ -754,11 +772,11 @@ class Handler(SimpleHTTPRequestHandler):
             self.wfile.write(('data: '+json.dumps(chunk,ensure_ascii=False)+'\n\n').encode())
             self.wfile.flush()
         messages=[dict(m) for m in payload['messages']]
-        counter=context_memory.Engine(engine.PORT,payload.get('chat_template_kwargs'))
+        counter=context_memory.Engine(engine.connection(),payload.get('chat_template_kwargs'))
         vision=counter.has_vision()
         base=messages[:]
         rounds=[]
-        stats=token_stats.TokenStats.for_engine(engine.PORT)
+        stats=token_stats.TokenStats.for_engine(engine.connection())
         idx=0
         last_boundary=0
         pending_views={}
@@ -803,8 +821,7 @@ class Handler(SimpleHTTPRequestHandler):
                 saw_done=False
                 text=''
                 thought=''
-                req=urllib.request.Request(f'http://127.0.0.1:{engine.PORT}/v1/chat/completions',data=json.dumps(plan).encode(),headers={'Content-Type':'application/json'})
-                with urllib.request.urlopen(req,timeout=300) as response:
+                with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',plan,timeout=300) as response:
                     for line in read_model_stream(response):
                         session.check()
                         if not line.startswith(b'data:'):continue
@@ -899,10 +916,8 @@ class Handler(SimpleHTTPRequestHandler):
                             internal.pop('tools',None);internal.pop('tool_choice',None)
                             # The worker cannot call any tools. Its visible output is
                             # tool evidence, not a second assistant speech bubble.
-                            request=urllib.request.Request(f'http://127.0.0.1:{engine.PORT}/v1/chat/completions',
-                                data=json.dumps(internal,ensure_ascii=True).encode(),headers={'Content-Type':'application/json'})
                             done=False;finish_reason=None;parts=[]
-                            with urllib.request.urlopen(request,timeout=300) as response:
+                            with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',internal,timeout=300) as response:
                                 for line in read_model_stream(response):
                                     session.check()
                                     if not line.startswith(b'data:'):continue
@@ -1023,10 +1038,8 @@ class Handler(SimpleHTTPRequestHandler):
             saw_done=False
             visible_text=''
             thought=''
-            stats=token_stats.TokenStats.for_engine(engine.PORT)
-            req=urllib.request.Request(f'http://127.0.0.1:{engine.PORT}/v1/chat/completions',
-                data=json.dumps(plan).encode(),headers={'Content-Type':'application/json'})
-            with urllib.request.urlopen(req,timeout=300) as response:
+            stats=token_stats.TokenStats.for_engine(engine.connection())
+            with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',plan,timeout=300) as response:
                 for line in read_model_stream(response):
                     if not line.startswith(b'data:'):continue
                     raw=line[5:].strip()
@@ -1059,7 +1072,7 @@ class Handler(SimpleHTTPRequestHandler):
                 fn=calls[min(calls)]
                 args=json.loads(fn['arguments'])
                 references=image_generation.read_references(archive['chat'],args.get('reference_ids',[]),catalog)
-                counter=context_memory.Engine(engine.PORT,payload.get('chat_template_kwargs'))
+                counter=context_memory.Engine(engine.connection(),payload.get('chat_template_kwargs'))
                 inspect=counter.has_vision()
                 send_event(image_tool_call=True)
                 status('Loading image model…')
@@ -1131,11 +1144,9 @@ class Handler(SimpleHTTPRequestHandler):
         limit=min(limit,512) if isinstance(limit,int) and limit>0 else 512
         data=dict(payload,messages=base+completion,tools=[tool],tool_choice='none',
                   stream=True,max_tokens=limit,timings_per_token=True)
-        req=urllib.request.Request(f'http://127.0.0.1:{engine.PORT}/v1/chat/completions',
-            data=json.dumps(data,ensure_ascii=False).encode(),headers={'Content-Type':'application/json'})
         stats.next_round()
         finish=None
-        with urllib.request.urlopen(req,timeout=90) as response:
+        with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',data,timeout=90) as response:
             for line in read_model_stream(response):
                 if not line.startswith(b'data:'):continue
                 raw=line[5:].strip()
@@ -1227,7 +1238,9 @@ class Handler(SimpleHTTPRequestHandler):
             with state_lock: return self.json_response(200,settings_info())
         if self.path == '/api/reasoning':
             with state_lock:
-                result=reasoning.capabilities(config,engine.PORT,None if loading or image_busy or sleeping else process,refresh=True)
+                result=reasoning.capabilities(engine.reasoning_config(config),engine.connection(),None if loading or image_busy or sleeping else process,refresh=True)
+                result['revision']=reasoning.revision(config)
+                if settings.advanced_enabled(config):result['model']+='\nadvanced'
             return self.json_response(200,result)
         if self.path == '/api/health':
             with state_lock:
@@ -1237,9 +1250,9 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.json_response(503, {'status':'loading'})
                 if sleeping:
                     missing=settings.missing_paths(config)
-                    return self.json_response(200, {'status':'sleeping','configured':bool(config['model']) and not missing,'missing_model_files':missing})
+                    return self.json_response(200, {'status':'sleeping','configured':settings.configured(config) and not missing,'missing_model_files':missing})
             try:
-                with urllib.request.urlopen(f'http://127.0.0.1:{engine.PORT}/health',timeout=2) as r:
+                with llama_client.endpoint(engine.connection()).open('/health',timeout=2) as r:
                     self.send_response(r.status)
                     self.send_header('Content-Type','application/json')
                     self.end_headers()

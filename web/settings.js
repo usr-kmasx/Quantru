@@ -46,6 +46,32 @@
       ['auto_update','Check for updates on startup','bool','Checks official llama.cpp releases in the background.'],
     ]]
   ];
+  const normalFlags = {
+    model:['--model'],mmproj:['--mmproj'],context:['--ctx-size'],thinking:['--reasoning','--reasoning-format'],
+    max_tokens:['--predict','--n-predict'],temperature:['--temp'],
+    spec_method:['--spec-type'],draft_model:['--spec-draft-model'],draft_tokens:['--spec-draft-n-max'],draft_min:['--spec-draft-n-min'],
+    gpu_mode:['--gpu-layers','--n-gpu-layers','--fit'],flash_attention:['--flash-attn'],
+    cache_k:['--cache-type-k'],cache_v:['--cache-type-v'],gpu_margin:['--fit-target'],
+    mmproj_offload:['--mmproj-offload','--no-mmproj-offload'],cache_prompt:['--cache-prompt','--no-cache-prompt'],
+    top_k:['--top-k'],top_p:['--top-p'],min_p:['--min-p'],repeat_penalty:['--repeat-penalty'],
+    presence_penalty:['--presence-penalty'],frequency_penalty:['--frequency-penalty'],seed:['--seed'],
+    reasoning_budget:['--reasoning-budget'],batch:['--batch-size'],ubatch:['--ubatch-size'],
+    threads:['--threads'],threads_batch:['--threads-batch'],
+  };
+  const advancedNames = new Map();
+  for(const [,fields] of llamaGroups){
+    for(const [key,label] of fields){
+      for(const flag of normalFlags[key]||[])advancedNames.set(flag,label);
+    }
+  }
+  const specializedNames = {
+    '--fit':'Automatic model fit','--gpu-layers':'GPU layers','--n-gpu-layers':'GPU layers',
+    '--reasoning-format':'Reasoning format','--chat-template':'Chat template',
+    '--lora':'LoRA adapter','--lora-scaled':'Scaled LoRA adapter','--api-key':'API key',
+  };
+  const flagAcronyms = {api:'API',cpu:'CPU',gguf:'GGUF',gpu:'GPU',kv:'KV',lora:'LoRA',numa:'NUMA',rpc:'RPC',ssl:'SSL',url:'URL'};
+  const advancedGroups = {'common params':'General','sampling params':'Sampling','example-specific params':'Server'};
+  const negativeShortFlags = new Set(['-nkvo','-nr','-no-kvu','-nocb','-no-ag']);
   const imageGroups = [
     ['General', [
       ['diffusion','Diffusion model','text','Absolute path to the image generation model.'],
@@ -87,7 +113,16 @@
   const status=dialog.querySelector('.llama-settings-status');
   const apply=dialog.querySelector('.settings-apply');
   const reset=dialog.querySelector('.settings-reset');
+  const normalPanel=isImage?form:form.querySelector('#llama-settings-normal-panel');
+  const advancedPanel=form.querySelector('#llama-settings-advanced-panel');
+  const advancedToggle=form.querySelector('#llama-settings-advanced');
+  const search=dialog.querySelector('#llama-settings-search');
+  const searchToggle=dialog.querySelector('.settings-search-toggle');
+  const searchClear=dialog.querySelector('.settings-search-clear');
+  const searchEmpty=form.querySelector('.settings-search-empty');
   let info = null, controls = new Map(), applying = false;
+  const advancedControls=new Map(), catalogByFlag=new Map();
+  let loadedOverrides={};
   let loraList=null, loraAdd=null, resolutionPresetButtons=[];
   const resolutionPresets=[
     ['Default · 512×512',512,512],
@@ -138,8 +173,180 @@
     if(text!==undefined)n.textContent=text;
     return n;
   }
+  function advancedName(key){
+    const words=key.replace(/^-+/,'').split(/[-_]+/);
+    return specializedNames[key]||advancedNames.get(key)||words.map((word,index)=>
+      flagAcronyms[word]||(index===0?word.charAt(0).toUpperCase()+word.slice(1):word)).join(' ');
+  }
+  function optionControl(option,label,descriptionId,entries){
+    const {key,flags,arguments:args}=option;
+    if(!args.length){
+      const field=make('select','settings-control settings-option-switch');
+      field.setAttribute('aria-label',label);
+      field.setAttribute('aria-describedby',descriptionId);
+      const negative=flags.find(flag=>flag!==key&&flag.startsWith('--no-'))
+        ||flags.find(flag=>flag!==key&&negativeShortFlags.has(flag));
+      for(const value of ['',key,negative].filter(value=>value!==undefined)){
+        const item=make('option','',value||'Default');item.value=value;field.append(item);
+      }
+      const saved=entries.at(-1)?.[0];
+      const savedNegative=saved!==key&&(saved?.startsWith('--no-')||negativeShortFlags.has(saved));
+      const initial=savedNegative&&negative?negative:flags.includes(saved)?key:'';
+      field.value=initial;
+      return {element:field, read:()=>field.value===initial?entries:field.value?[[field.value]]:[]};
+    }
+    const values=make('div','settings-option-values');
+    const list=make('div','settings-option-entries');
+    values.append(list);
+    if(option.repeatable||entries.length>1){
+      const add=make('button','settings-option-add','Add value');
+      add.type='button';
+      add.setAttribute('aria-label',`Add value for ${label}`);
+      add.addEventListener('click',()=>{
+        appendEntry([key],true);
+        list.lastElementChild.querySelector('input,textarea').focus();
+        changed();
+      });
+      for(const entry of entries)appendEntry(entry,true);
+      values.append(add);
+    }else{
+      appendEntry(entries[0]||[key],false);
+    }
+    function appendEntry(entry,removable){
+      const row=make('div','settings-option-entry');
+      const custom=removable?null:make('input');
+      const fields=[];
+      if(custom){
+        custom.type='checkbox';
+        custom.checked=entry.length>1;
+        const toggle=make('label','settings-option-override');
+        custom.setAttribute('aria-label',`Override default for ${label}`);
+        toggle.append(custom,make('span','','Override default'));
+        row.append(toggle);
+      }
+      for(const [i,arg] of args.entries()){
+        const path=i===0&&option.picker;
+        const field=make(path||option.secret?'input':'textarea','settings-control settings-option-argument');
+        if(path||option.secret)field.type=option.secret?'password':'text';
+        else field.rows=1;
+        field.spellcheck=false;field.autocomplete='off';field.value=entry[i+1]??'';
+        field.placeholder=arg;
+        field.setAttribute('aria-label',args.length===1?label:`${label} (${arg})`);
+        field.setAttribute('aria-describedby',descriptionId);
+        if(custom)field.addEventListener('input',()=>{custom.checked=true;});
+        row.append(path==='gguf'?pathControl(field,path):field);
+        fields.push(field);
+      }
+      if(removable){
+        const remove=make('button','settings-option-remove','Remove');
+        remove.type='button';
+        remove.setAttribute('aria-label',`Remove value for ${label}`);
+        remove.addEventListener('click',()=>{row.remove();changed();});
+        row.append(remove);
+      }
+      row.readValue=()=>{
+        if(custom&&!custom.checked)return null;
+        const args=fields.map(field=>field.value);
+        return args.every((value,i)=>value===entry[i+1])?entry:[key,...args];
+      };
+      list.append(row);
+    }
+    return {element:values, read:()=>Array.from(list.children,row=>row.readValue()).filter(Boolean)};
+  }
+  function buildAdvanced(overrides){
+    advancedPanel.replaceChildren();
+    advancedControls.clear();
+    catalogByFlag.clear();
+    const sections=new Map();
+    for(const [i,option] of (info.advanced_options||[]).entries()){
+      for(const flag of option.flags)catalogByFlag.set(flag,option);
+      if(!sections.has(option.group)){
+        const section=make('section','settings-category');
+        const list=make('div','settings-list');
+        section.append(make('h3','',advancedGroups[option.group]||option.group),list);
+        sections.set(option.group,list);advancedPanel.append(section);
+      }
+      const label=advancedName(option.key);
+      const row=make('div','settings-row settings-advanced-option');
+      row.dataset.option=option.key;
+      row.searchFlags=option.flags;
+      row.searchText=searchText(`${label} ${option.description||''}`);
+      const text=make('div','settings-label');
+      const description=make('div','settings-option-description');
+      description.id=`llama-option-description-${i}`;
+      description.append(make('code','settings-option-flags',option.flags.join(', ')));
+      if(option.description)description.append(make('p','settings-description',option.description));
+      if(option.default!==null&&option.default!==undefined&&!/\bdefaults?\b/i.test(option.description||'')){
+        description.append(make('p','settings-description',`Default · ${option.default||'(empty)'}`));
+      }
+      text.append(make('span','settings-name',label),description);
+      const editor=optionControl(option,label,description.id,overrides[option.key]||[]);
+      advancedControls.set(option.key,editor.read);
+      row.append(text,editor.element);
+      const list=sections.get(option.group);
+      if(option.key==='--model'||option.key==='--mmproj')list.prepend(row);
+      else list.append(row);
+    }
+    for(const [key,field] of controls){
+      const flags=new Set(normalFlags[key]||[]);
+      for(const flag of [...flags]){
+        for(const alias of catalogByFlag.get(flag)?.flags||[])flags.add(alias);
+      }
+      field.closest('.settings-row').searchFlags=[...flags];
+    }
+    loadedOverrides=overrides;
+  }
+  function setSearch(open){
+    search.parentElement.hidden=!open;
+    searchToggle.setAttribute('aria-expanded',String(open));
+    if(open)search.focus();
+    else{search.value='';searchToggle.focus();}
+    filterSettings();
+  }
+  function searchText(value){
+    return value.trim().toLowerCase().replace(/\s+/g,' ');
+  }
+  function filterSettings(){
+    if(!search)return;
+    const panel=advancedToggle.checked?advancedPanel:normalPanel;
+    const literal=search.value.trim();
+    const query=searchText(literal);
+    const shortFlag=/^-[a-z\d]+$/i.test(literal);
+    let matches=0;
+    for(const section of panel.children){
+      let sectionMatches=0;
+      for(const row of section.querySelectorAll('.settings-row')){
+        const flags=row.searchFlags||[];
+        const text=row.searchText;
+        const match=shortFlag?flags.includes(literal)
+          :text.includes(query)||flags.some(flag=>flag.toLowerCase().includes(query));
+        row.hidden=row.unavailable||!match;
+        if(!row.hidden)sectionMatches++;
+      }
+      section.hidden=sectionMatches===0;
+      matches+=sectionMatches;
+    }
+    searchClear.hidden=!search.value;
+    searchEmpty.hidden=!query||matches>0;
+  }
+  function syncProfile(){
+    const active=advancedToggle.checked;
+    advancedPanel.hidden=!active;
+    normalPanel.hidden=active;
+    advancedPanel.disabled=applying||!active;
+    normalPanel.disabled=applying||active;
+    advancedToggle.disabled=applying||(!active&&!advancedControls.size);
+    const method=controls.get('spec_method').value;
+    for(const key of ['draft_model','draft_tokens','draft_min']){
+      const field=controls.get(key);
+      field.closest('.settings-row').unavailable=method==='none';
+      field.disabled=method==='none';
+    }
+    controls.get('draft_model').required=method!=='none'&&method!=='draft-mtp';
+    filterSettings();
+  }
   function build() {
-    form.replaceChildren();
+    normalPanel.replaceChildren();
     controls.clear();loraList=null;loraAdd=null;resolutionPresetButtons=[];
     for(const [title,fields] of groups) {
       const section=make('section','settings-category');
@@ -174,6 +381,7 @@
           row.append(text,loraList,loraAdd);list.append(row);continue;
         }
         const row=make(type==='text'?'div':'label','settings-row'+(type==='text'?' settings-path':''));
+        if(!isImage)row.searchText=searchText(`${label} ${description}`);
         const text=make('div','settings-label');
         text.append(make('span','settings-name',label),make('small','settings-description',description));
         const field=make(type==='select'?'select':'input','settings-control');
@@ -197,19 +405,27 @@
         }else row.append(text,field);
         list.append(row);
       }
-      section.append(list);form.append(section);
+      section.append(list);normalPanel.append(section);
     }
   }
-  function fill(config) {
+  function fillNormal(config) {
     if(loraList){loraList.replaceChildren();for(const entry of config.loras||[])addLora(entry);}
     for(const [key,field] of controls) {
       if(field.type==='checkbox')field.checked=config[key];
       else field.value=config[key];
     }
     for(const item of resolutionPresetButtons)item.button.disabled=false;
-    syncResolutionPresets();changed();
+    syncResolutionPresets();
   }
-  function values(){
+  function fill(config){
+    fillNormal(config);
+    if(advancedToggle){
+      advancedToggle.checked=!!config.advanced?.enabled;
+      buildAdvanced(config.advanced?.overrides||{});
+    }
+    changed();
+  }
+  function normalValues(){
     const out={};
     for(const [key,field] of controls){
       out[key]=field.type==='checkbox'?field.checked:field.type==='number'?field.valueAsNumber:field.value;
@@ -217,47 +433,90 @@
     if(loraList)out.loras=Array.from(loraList.children,row=>row.readValue());
     return out;
   }
+  function values(){
+    if(isImage)return normalValues();
+    if(!advancedToggle.checked){
+      return {...normalValues(),advanced:{enabled:false,overrides:info.config.advanced?.overrides||{}}};
+    }
+    const overrides={...loadedOverrides};
+    for(const [key,read] of advancedControls){
+      const entries=read();
+      if(entries.length)overrides[key]=entries;
+      else delete overrides[key];
+    }
+    return {advanced:{enabled:true,overrides}};
+  }
+  function profileChanged(current){
+    const saved=info.config.advanced||{enabled:false,overrides:{}};
+    if(current.enabled!==saved.enabled)return true;
+    if(!current.enabled)return false;
+    const before=saved.overrides, after=current.overrides;
+    return Object.keys(before).length!==Object.keys(after).length
+      ||Object.keys(after).some(key=>JSON.stringify(after[key])!==JSON.stringify(before[key]));
+  }
   function changed(){
     if(!info||applying){apply.disabled=true;return;}
     syncResolutionPresets();
     if(!isImage){
-    const method=controls.get('spec_method').value;
-    const active=method!=='none';
-    for(const key of ['draft_model','draft_tokens','draft_min']){
-      const field=controls.get(key);
-      field.closest('.settings-row').hidden=!active;
-      field.disabled=!active;
-    }
-    controls.get('draft_model').required=active&&method!=='draft-mtp';
+      syncProfile();
+      reset.disabled=advancedToggle.checked&&!advancedControls.size;
     }else{
       const tile=controls.get('vae_tile_size');tile.disabled=!controls.get('vae_tiling').checked;tile.closest('.settings-row').hidden=tile.disabled;
     }
     if(loraAdd)loraAdd.disabled=loraList.children.length>=16;
-    const current=values(), diff=Object.keys(current).filter(key=>JSON.stringify(current[key])!==JSON.stringify(info.config[key]));
-    const reload=diff.some(key=>!info.runtime.includes(key));
-    apply.disabled=!diff.length||!form.checkValidity()||info.loading;
+    const current=values();
+    const diff=Object.keys(current).filter(key=>key!=='advanced'&&JSON.stringify(current[key])!==JSON.stringify(info.config[key]));
+    const profileChangedSinceSave=!isImage&&profileChanged(current.advanced);
+    const dirty=diff.length>0||profileChangedSinceSave;
+    const reload=profileChangedSinceSave||diff.some(key=>!info.runtime.includes(key));
+    apply.disabled=!dirty||!form.checkValidity()||info.loading;
     apply.textContent=reload?'Apply & reload':'Apply';
-    status.textContent=diff.length?(reload?'Model will reload.':(isImage?'Applies to the next image.':'Applies to the next response.')):'';
+    status.textContent=dirty?(reload?'Model will reload.':(isImage?'Applies to the next image.':'Applies to the next response.'))
+      :(advancedToggle&&!advancedControls.size?(info.advanced_error||'Advanced settings are currently unavailable.'):'');
   }
   async function load(){
     if(applying)return;
     status.textContent='Loading settings…'; apply.disabled=true; reset.disabled=true;
+    info=null;
+    if(advancedToggle){normalPanel.disabled=true;advancedPanel.disabled=true;advancedToggle.disabled=true;}
     try{
       const response=await fetch(endpoint,{cache:'no-store'});
       if(!response.ok)throw Error('Settings unavailable');
       info=await response.json();
-      fill(info.config);reset.disabled=false;
+      reset.disabled=false;fill(info.config);
     }catch(error){status.textContent=error.message;}
   }
   build();
+  if(search){
+    searchToggle.addEventListener('click',()=>setSearch(search.parentElement.hidden));
+    search.addEventListener('input',filterSettings);
+    search.addEventListener('search',filterSettings);
+    search.addEventListener('keydown',event=>{
+      if(event.key==='Escape'){event.preventDefault();event.stopPropagation();setSearch(false);}
+    });
+    searchClear.addEventListener('click',()=>{search.value='';filterSettings();search.focus();});
+    dialog.addEventListener('close',()=>{
+      search.parentElement.hidden=true;
+      searchToggle.setAttribute('aria-expanded','false');
+      search.value='';
+      filterSettings();
+    });
+    advancedToggle.addEventListener('change',()=>{dialog.querySelector('.llama-settings-body').scrollTop=0;});
+  }
   document.querySelector(buttonId).addEventListener('click',load);
   form.addEventListener('input',changed);
-  reset.onclick=()=>{if(info&&!applying)fill(info.defaults);};
+  reset.onclick=()=>{
+    if(!info||applying)return;
+    if(advancedToggle?.checked)buildAdvanced({});
+    else fillNormal(info.defaults);
+    changed();
+  };
   form.addEventListener('submit',async e=>{
-    e.preventDefault();if(!info||applying||!form.checkValidity())return;
-    applying=true;apply.disabled=true;reset.disabled=true;
+    e.preventDefault();if(!info||applying||apply.disabled||!form.checkValidity())return;
     const candidate=values();
+    applying=true;apply.disabled=true;reset.disabled=true;
     status.textContent=apply.textContent.includes('reload')?'Reloading model…':'Applying…';
+    if(advancedToggle)syncProfile();
     for(const field of controls.values())field.disabled=true;
     for(const item of resolutionPresetButtons)item.button.disabled=true;
     if(loraList)for(const field of loraList.parentElement.querySelectorAll('input,button'))field.disabled=true;

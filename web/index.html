@@ -42,10 +42,27 @@
 <dialog class="llama-settings" autofocus aria-labelledby="llama-settings-title">
   <header class="llama-settings-header">
     <h2 id="llama-settings-title">llama.cpp</h2>
-    <button class="llama-settings-close" type="button" aria-label="Close">×</button>
+    <div class="settings-header-actions">
+      <button class="settings-search-toggle" type="button" aria-label="Search settings" aria-controls="llama-settings-search" aria-expanded="false" title="Search settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4.5 4.5"/></svg>
+      </button>
+      <button class="llama-settings-close" type="button" aria-label="Close">×</button>
+    </div>
   </header>
+  <div class="settings-search" hidden>
+    <input id="llama-settings-search" class="settings-control" type="search" placeholder="Find a setting or flag" aria-label="Find a setting or flag" autocomplete="off" spellcheck="false">
+    <button class="settings-search-clear" type="button" hidden>Clear</button>
+  </div>
   <div class="llama-settings-body">
-    <form id="llama-settings-form"></form>
+    <form id="llama-settings-form">
+      <fieldset class="settings-profile" id="llama-settings-normal-panel" aria-label="Normal settings" disabled></fieldset>
+      <fieldset class="settings-profile" id="llama-settings-advanced-panel" aria-label="Advanced settings" hidden disabled></fieldset>
+      <p class="settings-search-empty" role="status" hidden>No matching settings.</p>
+      <label class="settings-row settings-profile-toggle">
+        <span class="settings-name">Advanced profile</span>
+        <input class="settings-switch" id="llama-settings-advanced" type="checkbox" aria-controls="llama-settings-normal-panel llama-settings-advanced-panel" disabled>
+      </label>
+    </form>
   </div>
   <footer class="llama-settings-footer">
     <span class="llama-settings-status" role="status"></span>

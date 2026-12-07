@@ -31,9 +31,18 @@ CHOICES = {'spec_method':SPEC_METHODS,'gpu_mode':('vram-first','auto'),'flash_at
            'cache_k':('f16','q8_0','q4_0','q4_1','q5_0','q5_1'),
            'cache_v':('f16','q8_0','q4_0','q4_1','q5_0','q5_1')}
 def validate(data,check_files=True):
-    if not isinstance(data,dict) or set(data) - set(DEFAULTS):
+    if not isinstance(data,dict) or set(data) - (set(DEFAULTS)|{'advanced'}):
         raise ValueError('Unknown setting')
-    result = {**DEFAULTS, **data}
+    advanced = data.get('advanced', {'enabled':False,'overrides':{}})
+    if not isinstance(advanced,dict) or set(advanced) != {'enabled','overrides'} or type(advanced['enabled']) is not bool or not isinstance(advanced['overrides'],dict):
+        raise ValueError('Invalid advanced profile')
+    for rows in advanced['overrides'].values():
+        if not isinstance(rows,list):raise ValueError('Invalid advanced option occurrences')
+        for row in rows:
+            if not isinstance(row,list) or not row or not all(isinstance(arg,str) for arg in row):
+                raise ValueError('Invalid advanced option arguments')
+    check_files=check_files and not advanced['enabled']
+    result = {**DEFAULTS, **data, 'advanced':advanced}
     for key,value in result.items():
         if key in INTS:
             lo,hi=INTS[key]
@@ -43,7 +52,7 @@ def validate(data,check_files=True):
             if type(value) not in (int,float) or not lo <= value <= hi: raise ValueError(f'Invalid {key}')
         elif key in CHOICES:
             if value not in CHOICES[key]: raise ValueError(f'Invalid {key}')
-        elif type(DEFAULTS[key]) is bool:
+        elif type(DEFAULTS.get(key)) is bool:
             if type(value) is not bool: raise ValueError(f'Invalid {key}')
         elif key in ('model','mmproj','draft_model'):
             if value == '': continue
@@ -69,7 +78,43 @@ def load():
     # A moved or temporarily unavailable model must not prevent the UI from opening.
     # Saving settings and starting inference still require real, existing files.
     return validate(json.loads(FILE.read_text()),check_files=False)
+
+def advanced_enabled(config):
+    return config.get('advanced',{}).get('enabled',False)
+
+def profile_candidate(current, updates):
+    if not isinstance(updates,dict) or set(updates) - (set(DEFAULTS)|{'advanced'}):
+        raise ValueError('Unknown setting')
+    advance=updates.get('advanced',{'enabled':False,'overrides':{}})
+    if not isinstance(advance,dict) or set(advance) != {'enabled','overrides'} or type(advance['enabled']) is not bool:
+        raise ValueError('Invalid advanced profile')
+    if advance['enabled']:
+        return validate({**current,'advanced':advance})
+    ordinary={k:v for k,v in updates.items() if k!='advanced'}
+    return validate({**current,**ordinary,'advanced':{'enabled':False,'overrides':current.get('advanced',{}).get('overrides',{})}})
+
+def configured(data):
+    if not advanced_enabled(data):return bool(data['model'])
+    options=data['advanced']['overrides']
+    # Without a direct model, llama-server can obtain it remotely, use an
+    # upstream preset or serve a directory as a model router.
+    sources=('--model','--model-url','--hf-repo','--docker-repo','--models-dir','--models-preset')
+    for option,rows in options.items():
+        if not rows:continue
+        if option in sources and len(rows[-1])==2 and rows[-1][1]:return True
+        if option=='--spec-default' or (option.startswith(('--fim-','--embd-','--gpt-oss-','--vision-')) and option.endswith(('-default','-spec'))):
+            return True
+    return False
+
 def missing_paths(data):
+    if advanced_enabled(data):
+        options=data['advanced']['overrides']
+        missing=[]
+        for flag in ('--model','--mmproj','--spec-draft-model'):
+            rows=options.get(flag)
+            if rows and len(rows[-1])==2 and rows[-1][1] and not (ROOT/rows[-1][1]).is_file():
+                missing.append(flag)
+        return missing
     return [key for key in ('model','mmproj','draft_model')
             if data.get(key) and not pathlib.Path(data[key]).is_file()]
 

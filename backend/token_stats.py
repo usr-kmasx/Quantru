@@ -2,7 +2,7 @@
 from collections import deque
 import math
 import json
-import urllib.request
+from . import llama_client
 
 class TokenStats:
     def __init__(self,context_limit=None):
@@ -15,10 +15,10 @@ class TokenStats:
 
     @classmethod
     def for_engine(cls,port):
-        # Read the actual per-slot context capacity (one slot in Quantru).
+        # Read the actual context capacity of a server slot.
         # Do not delay or fail inference when an older engine lacks this field.
         try:
-            with urllib.request.urlopen(f'http://127.0.0.1:{port}/props',timeout=2) as response:
+            with llama_client.endpoint(port).open('/props',timeout=2) as response:
                 limit=json.load(response)['default_generation_settings']['n_ctx']
             if type(limit) is int and limit>0:return cls(limit)
         except (OSError,ValueError,KeyError,TypeError):pass

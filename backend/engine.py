@@ -1,8 +1,10 @@
 import time, urllib.error
+from dataclasses import replace
 import hashlib, json, os, pathlib, re, subprocess, tarfile, tempfile, threading, urllib.request, shutil
 try:
-    from . import settings
+    from . import llama_client, llama_options, settings
 except ImportError:
+    import llama_client, llama_options
     import settings
 ROOT = pathlib.Path(__file__).resolve().parent
 PORT = 8766
@@ -101,18 +103,99 @@ def speculative_args(c):
     return args
 
 active_profile = None
+active_endpoint = None
+active_properties = None
+
+def clear_active():
+    global active_profile, active_endpoint, active_properties
+    active_profile = active_endpoint = active_properties = None
+
+def connection():
+    return active_endpoint if active_endpoint is not None else PORT
+
+def reasoning_config(config):
+    if not settings.advanced_enabled(config):return config
+    options=config['advanced']['overrides']
+    value=llama_options.value
+    props=active_properties or {}
+    try:budget=int(value(options,'--reasoning-budget',os.environ.get('LLAMA_ARG_THINK_BUDGET','-1')))
+    except ValueError:budget=None
+    return {**config,
+            'model':props.get('model_path') or value(options,'--model',''),
+            'mmproj':value(options,'--mmproj',''),
+            'thinking':value(options,'--reasoning',os.environ.get('LLAMA_ARG_REASONING','auto'))!='off',
+            'reasoning_budget':budget}
+
+def effective_config(config):
+    if not settings.advanced_enabled(config):return config
+    actual=reasoning_config(config)
+    context=(active_properties or {}).get('default_generation_settings',{}).get('n_ctx')
+    if type(context) is not int or context<=0:
+        raise RuntimeError('llama.cpp did not report the active context length.')
+    return {**actual,'context':context}
+
+def wait_until_healthy(process, server):
+    for _ in range(240):
+        if process.poll() is not None:
+            raise RuntimeError(f'llama-server exited with code {process.returncode}. Check the model and server options.')
+        try:
+            with server.open('/health',timeout=1) as response:
+                if response.status==200:return
+        except OSError:
+            pass
+        time.sleep(.5)
+    raise RuntimeError('Model loading timed out')
+
+def stop_failed(process):
+    if process.poll() is not None:return
+    process.terminate()
+    try:process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+def start_advanced(config,version,env):
+    global active_endpoint, active_profile, active_properties
+    options=llama_options.validate_overrides(config['advanced']['overrides'],llama_options.catalog(version))
+    server=llama_client.from_overrides(options,env,ROOT)
+    args=[str(version/'llama-server'),*llama_options.arguments(options)]
+    process=subprocess.Popen(args,env=env,cwd=ROOT)
+    try:
+        wait_until_healthy(process,server)
+        # A native router exposes model-scoped properties and tokenization.
+        with server.open('/props',timeout=3) as response:
+            props=json.load(response)
+        if not props.get('default_generation_settings',{}).get('n_ctx'):
+            with server.open('/v1/models',timeout=5) as response:
+                models=json.load(response).get('data',[])
+            model=next((entry['id'] for entry in models if entry.get('id')),None)
+            if not model:raise ValueError('No model was found in the llama.cpp server.')
+            server=replace(server,model=model)
+            with server.open('/props',timeout=120) as response:
+                props=json.load(response)
+        context=props.get('default_generation_settings',{}).get('n_ctx')
+        if type(context) is not int or context<=0:
+            raise RuntimeError('llama.cpp did not report the active context length.')
+        prune_obsolete(version)
+        active_endpoint,active_properties,active_profile=server,props,'advanced'
+        return process
+    except Exception:
+        stop_failed(process)
+        raise
+
 def start(config=None, check_updates=True):
     global active_profile
-    active_profile = None
+    clear_active()
     c = settings.validate(config if config is not None else settings.load())
-    if not c['model']:raise ValueError('Choose a chat model in llama.cpp settings first.')
-    model = pathlib.Path(c['model'])
-    mmproj = pathlib.Path(c['mmproj']) if c['mmproj'] else None
+    if not settings.configured(c):raise ValueError('Choose a chat model in llama.cpp settings first.')
     version = current()
     if version is None: version = update()
     elif check_updates and c['auto_update']: threading.Thread(target=check_update,daemon=True).start()
     env = os.environ.copy()
     env['LD_LIBRARY_PATH'] = str(version) + ':' + env.get('LD_LIBRARY_PATH','')
+    if settings.advanced_enabled(c):return start_advanced(c,version,env)
+    model = pathlib.Path(c['model'])
+    mmproj = pathlib.Path(c['mmproj']) if c['mmproj'] else None
     env['GGML_VK_VISIBLE_DEVICES'] = '0'
     base = [str(version/'llama-server'),'-m',str(model),'--host','127.0.0.1','--port',str(PORT),'-c',str(c['context']),'-np','1','-fa',c['flash_attention'],'-ctk',c['cache_k'],'-ctv',c['cache_v'],'-b',str(c['batch']),'-ub',str(c['ubatch']),'-t',str(c['threads']),'-tb',str(c['threads_batch']),'--reasoning','auto','--reasoning-budget',str(c['reasoning_budget']),'--cache-prompt' if c['cache_prompt'] else '--no-cache-prompt']
     if mmproj:
@@ -145,28 +228,14 @@ def start(config=None, check_updates=True):
         print('Loading profile:', name, flush=True)
         process = subprocess.Popen(base+options,env=env,cwd=ROOT)
         try:
-            for _ in range(240):
-                if process.poll() is not None:
-                    raise RuntimeError(f'llama-server exited: {process.returncode}')
-                try:
-                    with urllib.request.urlopen(f'http://127.0.0.1:{PORT}/health',timeout=1) as r:
-                        if r.status == 200:
-                            print('Active profile:',name,flush=True)
-                            active_profile = name
-                            prune_obsolete(version)
-                            return process
-                except (OSError, urllib.error.URLError):
-                    pass
-                time.sleep(.5)
-            raise RuntimeError('Model loading timed out')
+            wait_until_healthy(process,llama_client.endpoint(PORT))
+            print('Active profile:',name,flush=True)
+            active_profile = name
+            prune_obsolete(version)
+            return process
         except Exception as e:
             print(name,'failed:',e,flush=True)
-            if process.poll() is None:
-                process.terminate()
-                try: process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            stop_failed(process)
     raise RuntimeError('All loading profiles failed')
 if __name__ == '__main__':
     update()

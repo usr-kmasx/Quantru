@@ -3,8 +3,7 @@ import json
 import base64
 import re
 import sqlite3
-import urllib.request
-from . import chat_history as archive, chat_tools, documents, html_edit
+from . import chat_history as archive, chat_tools, documents, html_edit, llama_client
 
 def init(db):
     # Triggers keep the index and summary consistent with edits and deletions.
@@ -47,16 +46,14 @@ def init(db):
 
 class Engine:
     def __init__(self, port, kwargs=None):
-        self.base=f'http://127.0.0.1:{port}'
+        self.server=llama_client.endpoint(port)
         self.kwargs=kwargs or {}
     def post(self,path,data,timeout=20):
-        req=urllib.request.Request(self.base+path,data=json.dumps(data,ensure_ascii=False).encode(),
-                                   headers={'Content-Type':'application/json'})
-        with urllib.request.urlopen(req,timeout=timeout) as r:
+        with self.server.open(path,data,timeout=timeout) as r:
             return json.load(r)
     def properties(self):
         try:
-            with urllib.request.urlopen(self.base+'/props',timeout=3) as r:
+            with self.server.open('/props',timeout=3) as r:
                 result=json.load(r)
                 return result if isinstance(result,dict) else {}
         except (OSError,ValueError,TypeError,AttributeError):
@@ -84,7 +81,8 @@ class Engine:
                         media+=2048
                 value='\n'.join(pieces)
             projected.append({**m,'content':value})
-        payload={'messages':projected,'chat_template_kwargs':self.kwargs}
+        payload={'messages':projected}
+        if self.kwargs:payload['chat_template_kwargs']=self.kwargs
         if tools:payload['tools']=tools
         prompt=self.post('/apply-template',payload)['prompt']
         return self.tokens(prompt)+media+16

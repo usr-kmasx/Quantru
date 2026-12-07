@@ -7,6 +7,7 @@ import struct
 import threading
 import urllib.request
 from functools import lru_cache
+from . import llama_client
 
 BUDGETS={'low':512,'medium':2048,'high':8192,'max':32768}
 NATIVE=('minimal','low','medium','high','xhigh','max')
@@ -117,7 +118,7 @@ def capabilities(config,port,process=None,*,refresh=False):
         result=dict(previous[1]) if previous else metadata_caps(key)
         if process is not None and process.poll() is None and (refresh or previous is None or previous[0]!=process.pid):
             try:
-                with urllib.request.urlopen(f'http://127.0.0.1:{port}/props',timeout=2) as r:
+                with llama_client.endpoint(port).open('/props',timeout=2) as r:
                     props=json.load(r)
                 caps=props.get('chat_template_caps') or {}
                 template=props.get('chat_template_tool_use') or props.get('chat_template')
@@ -149,8 +150,8 @@ def apply(payload,choice,caps,config):
     if choice is None:return
     if not isinstance(choice,str) or choice not in ('default','off',*NATIVE):
         raise ValueError('Invalid reasoning level.')
-    kwargs=payload.setdefault('chat_template_kwargs',{})
     if choice=='default' or caps['supported'] is False:return
+    kwargs=payload.setdefault('chat_template_kwargs',{})
     if choice=='off':
         kwargs['enable_thinking']=False
         payload['reasoning_effort']='none'

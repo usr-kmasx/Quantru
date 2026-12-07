@@ -211,12 +211,14 @@ main{transition:margin-left var(--panel-motion)}
 .llama-settings::backdrop{background:#0008}
 .llama-settings-header{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid #3c3c3c}
 .llama-settings-header h2{font-size:15px;font-weight:600;margin:0}
-.llama-settings-close{display:grid;place-items:center;width:30px;height:30px;border:0;border-radius:50%;background:transparent;color:#ccc;cursor:pointer;font:24px/1 system-ui}
-.llama-settings-close:hover{background:#444}
+.llama-settings-close,.settings-search-toggle{display:grid;place-items:center;width:30px;height:30px;border:0;border-radius:50%;background:transparent;color:#ccc;cursor:pointer;font:24px/1 system-ui}
+.llama-settings-close:hover,.settings-search-toggle:hover,.settings-search-toggle[aria-expanded=true]{background:#444}
+.settings-header-actions{display:flex;align-items:center;gap:6px}
+.settings-search-toggle svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round}
 /* Focus the dialog on opening, not its close button. Keep one keyboard focus ring. */
 .llama-settings:focus,.mobile-pair-dialog:focus{outline:none}
 .llama-settings-close:focus{outline:none;box-shadow:none}
-.llama-settings-close:focus-visible{outline:1px solid #aaa;outline-offset:2px}
+.llama-settings-close:focus-visible,.settings-search-toggle:focus-visible{outline:1px solid #aaa;outline-offset:2px}
 .llama-settings-body{flex:1;min-height:0;overflow:auto;padding:16px}
 
 /* Categorized llama.cpp settings */
@@ -235,6 +237,29 @@ main{transition:margin-left var(--panel-motion)}
 .settings-label{display:flex;flex-direction:column;gap:3px;min-width:0}
 .settings-name{color:#e7e7e7;font-size:14px;font-weight:500}
 .settings-description{color:#9c9c9c;font-size:12px;line-height:1.4}
+.settings-search{display:flex;gap:8px;align-items:center;padding:10px 20px;border-bottom:1px solid #3c3c3c;flex-shrink:0}
+.settings-search .settings-control{flex:1}
+.settings-search input::-webkit-search-cancel-button{display:none}
+.settings-search[hidden],.settings-search-clear[hidden],.settings-profile[hidden]{display:none}
+.settings-search-empty{margin:6px 2px 20px;font-size:13px;color:#bcbcbc}
+.settings-profile{border:0;min-width:0;margin:0;padding:0}
+.settings-profile-toggle{min-height:48px;background:#2d2d2d;border:1px solid #414141;border-radius:12px}
+#llama-settings-advanced-panel:not([hidden])~.settings-profile-toggle{position:sticky;bottom:0;z-index:1;box-shadow:0 20px #262626}
+.settings-profile-toggle input:disabled{opacity:.45;cursor:default}
+.settings-advanced-option{display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,42%);align-items:start}
+.settings-option-description{display:grid;gap:4px;overflow-wrap:anywhere}
+.settings-option-description p{margin:0;white-space:pre-line}
+.settings-option-flags{color:#bcbcbc;font:11px/1.4 ui-monospace,monospace}
+.settings-option-values,.settings-option-entries,.settings-option-entry{display:grid;gap:6px;min-width:0}
+.settings-option-entry+.settings-option-entry{border-top:1px solid #414141;padding-top:6px}
+.settings-option-override{display:flex;align-items:center;gap:6px;color:#ccc;font-size:12px}
+.settings-option-override input{margin:0;accent-color:#3372d7}
+.settings-option-argument{width:100%;min-height:34px}
+textarea.settings-option-argument{resize:vertical}
+.settings-advanced-option .settings-option-switch{width:100%}
+.settings-option-add,.settings-option-remove,.settings-search-clear{justify-self:start;padding:5px 8px;border:1px solid #494949;border-radius:7px;background:#353535;color:#ddd;font:12px system-ui;cursor:pointer}
+.settings-option-add:hover,.settings-option-remove:hover,.settings-search-clear:hover{background:#444}
+.settings-option-add:disabled,.settings-option-remove:disabled{opacity:.45;cursor:default}
 .settings-control{font:13px system-ui;color:#eee;background:#242424;border:1px solid #494949;border-radius:7px;padding:8px 10px;min-width:0;max-width:100%;outline:none}
 .settings-control:focus-visible{border-color:#8a8a8a}
 .settings-control[type=number]{width:112px}
@@ -251,7 +276,7 @@ select.settings-control{width:150px}
 .llama-settings-footer .settings-apply{background:#eee;color:#222}
 .llama-settings-footer button:disabled{opacity:.4;cursor:default}
 .llama-settings-footer button:not(:disabled):hover{filter:brightness(1.12)}
-@media(max-width:550px){.llama-settings-body{padding:14px}.settings-row{gap:10px;padding:11px}.llama-settings-footer{flex-wrap:wrap}.llama-settings-status{flex-basis:100%}}
+@media(max-width:550px){.llama-settings-body{padding:14px}.settings-row{gap:10px;padding:11px}.llama-settings-footer{flex-wrap:wrap}.llama-settings-status{flex-basis:100%}.settings-search{padding-inline:14px}.settings-advanced-option{grid-template-columns:minmax(0,1fr)}}
 
 .settings-row[hidden]{display:none}
 
