@@ -75,6 +75,10 @@ Quantru has been tested on Arch Linux with an AMD Radeon RX 580 8 GB using Vulka
 
 This is the initial public version. The application is feature-complete for its current scope; further changes may follow as issues are found.
 
+## License
+
+Quantru's original code is licensed under the [MIT License](LICENSE). Third-party libraries and models retain their respective licenses. See [Third-party components](docs/THIRD_PARTY.md).
+
 ## Credits
 
-Quantru builds on [llama.cpp](https://github.com/ggml-org/llama.cpp), [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp), [audio.cpp](https://github.com/0xShug0/audio.cpp), GTK, libadwaita, and WebKitGTK. Third-party libraries and models retain their respective licenses.
+Quantru builds on [llama.cpp](https://github.com/ggml-org/llama.cpp), [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp), [audio.cpp](https://github.com/0xShug0/audio.cpp), GTK, libadwaita, and WebKitGTK.

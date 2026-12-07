@@ -59,7 +59,7 @@ fi
 # Explicit source allowlist. Never copy databases, settings, invitations,
 # update state, downloaded weights, native builds or caches from the source.
 cp "$SOURCE/app.py" "$SOURCE/tray.py" "$SOURCE/server.py" "$SOURCE/native-scroll.js" "$SOURCE/native-model-picker.js" "$SOURCE/native-focus.js" "$SOURCE/run.sh" "$SOURCE/run-web.sh" "$SOURCE/install.py" "$SOURCE/install.sh" "$SOURCE/INSTALL.md" "$DEST/"
-cp "$SOURCE/uninstall.sh" "$DEST/"
+cp "$SOURCE/uninstall.sh" "$SOURCE/LICENSE" "$DEST/"
 cp "$SOURCE"/backend/*.py "$DEST/backend/"
 cp -R "$SOURCE/web/." "$DEST/web/"
 if (( update )); then
