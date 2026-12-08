@@ -43,6 +43,7 @@
   <header class="llama-settings-header">
     <h2 id="llama-settings-title">llama.cpp</h2>
     <div class="settings-header-actions">
+      <button class="settings-profile-add" type="button" hidden disabled>Add new profile</button>
       <button class="settings-search-toggle" type="button" aria-label="Search settings" aria-controls="llama-settings-search" aria-expanded="false" title="Search settings">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4.5 4.5"/></svg>
       </button>
@@ -58,10 +59,22 @@
       <fieldset class="settings-profile" id="llama-settings-normal-panel" aria-label="Normal settings" disabled></fieldset>
       <fieldset class="settings-profile" id="llama-settings-advanced-panel" aria-label="Advanced settings" hidden disabled></fieldset>
       <p class="settings-search-empty" role="status" hidden>No matching settings.</p>
-      <label class="settings-row settings-profile-toggle">
-        <span class="settings-name">Advanced profile</span>
-        <input class="settings-switch" id="llama-settings-advanced" type="checkbox" aria-controls="llama-settings-normal-panel llama-settings-advanced-panel" disabled>
-      </label>
+      <div class="settings-profile-footer">
+        <fieldset class="settings-saved-profiles" id="llama-settings-saved-profiles" aria-label="Saved profiles" hidden disabled>
+          <div class="settings-saved-profile-control">
+            <span id="llama-profile-label" class="settings-name">Saved profiles</span>
+            <button class="settings-profile-select" type="button" aria-expanded="false" aria-controls="llama-profile-options" aria-labelledby="llama-profile-label llama-profile-selection" disabled>
+              <span id="llama-profile-selection">No saved profiles</span>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 10 4-4 4 4"/></svg>
+            </button>
+          </div>
+          <div id="llama-profile-options" class="settings-saved-profile-list" role="group" aria-label="Profile options" hidden></div>
+        </fieldset>
+        <label class="settings-row settings-profile-toggle">
+          <span class="settings-name">Advanced profile</span>
+          <input class="settings-switch" id="llama-settings-advanced" type="checkbox" aria-controls="llama-settings-normal-panel llama-settings-advanced-panel llama-settings-saved-profiles" disabled>
+        </label>
+      </div>
     </form>
   </div>
   <footer class="llama-settings-footer">

@@ -115,7 +115,7 @@ def connection():
 
 def reasoning_config(config):
     if not settings.advanced_enabled(config):return config
-    options=config['advanced']['overrides']
+    options=settings.advanced_overrides(config)
     value=llama_options.value
     props=active_properties or {}
     try:budget=int(value(options,'--reasoning-budget',os.environ.get('LLAMA_ARG_THINK_BUDGET','-1')))
@@ -156,7 +156,7 @@ def stop_failed(process):
 
 def start_advanced(config,version,env):
     global active_endpoint, active_profile, active_properties
-    options=llama_options.validate_overrides(config['advanced']['overrides'],llama_options.catalog(version))
+    options=llama_options.validate_overrides(settings.advanced_overrides(config),llama_options.catalog(version))
     server=llama_client.from_overrides(options,env,ROOT)
     args=[str(version/'llama-server'),*llama_options.arguments(options)]
     process=subprocess.Popen(args,env=env,cwd=ROOT)

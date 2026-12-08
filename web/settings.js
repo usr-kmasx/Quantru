@@ -116,6 +116,12 @@
   const normalPanel=isImage?form:form.querySelector('#llama-settings-normal-panel');
   const advancedPanel=form.querySelector('#llama-settings-advanced-panel');
   const advancedToggle=form.querySelector('#llama-settings-advanced');
+  const profileAdd=dialog.querySelector('.settings-profile-add');
+  const settingsBody=dialog.querySelector('.llama-settings-body');
+  const savedProfiles=form.querySelector('.settings-saved-profiles');
+  const savedProfilesList=form.querySelector('.settings-saved-profile-list');
+  const profileSelect=form.querySelector('.settings-profile-select');
+  const profileSelection=form.querySelector('#llama-profile-selection');
   const search=dialog.querySelector('#llama-settings-search');
   const searchToggle=dialog.querySelector('.settings-search-toggle');
   const searchClear=dialog.querySelector('.settings-search-clear');
@@ -123,6 +129,8 @@
   let info = null, controls = new Map(), applying = false;
   const advancedControls=new Map(), catalogByFlag=new Map();
   let loadedOverrides={};
+  let draftProfileId=null, profileApplyRequested=false, profileBusy=false;
+  let cancelProfileRename=null;
   let loraList=null, loraAdd=null, resolutionPresetButtons=[];
   const resolutionPresets=[
     ['Default · 512×512',512,512],
@@ -296,6 +304,164 @@
     }
     loadedOverrides=overrides;
   }
+  function renderSavedProfiles(){
+    cancelProfileRename=null;
+    savedProfilesList.replaceChildren();
+    const profiles=info.saved_profiles||[];
+    const selected=profiles.find(profile=>profile.id===draftProfileId);
+    profileSelect.disabled=!profiles.length||!!info.saved_profiles_error;
+    profileSelection.textContent=info.saved_profiles_error?'Saved profiles unavailable':
+      selected?.name||(profiles.length?'Select a profile':'No saved profiles');
+    profileSelect.title=info.saved_profiles_error||selected?.name||'';
+    if(profileSelect.disabled){setProfilesOpen(false);return;}
+    for(const {id,name} of profiles){
+      const row=make('div','settings-saved-profile-row');
+      for(const [action,label,css] of [
+        ['load','Load','settings-profile-choice'],
+        ['rename','Rename','settings-profile-action'],
+        ['delete','Delete','settings-profile-action'],
+      ]){
+        const button=make('button',css,action==='load'?name:label);
+        button.type='button';
+        button.dataset.profileId=id;
+        button.dataset.profileAction=action;
+        button.setAttribute('aria-label',`${label} ${name}`);
+        if(action==='load'){
+          button.title=name;
+          button.setAttribute('aria-pressed',String(draftProfileId===id));
+        }
+        button.addEventListener('click',()=>editSavedProfile(action,id,name,button));
+        row.append(button);
+      }
+      savedProfilesList.append(row);
+    }
+  }
+  function setProfilesOpen(open){
+    savedProfilesList.hidden=!open;
+    profileSelect.setAttribute('aria-expanded',String(open));
+    if(!open)cancelProfileRename?.();
+    if(open){
+      fitProfileList();
+      const profile=savedProfilesList.querySelector('[aria-pressed="true"]')||savedProfilesList.querySelector('.settings-profile-choice');
+      if(profile){
+        profile.focus({preventScroll:true});
+        savedProfilesList.scrollTop=Math.max(0,profile.offsetTop+profile.offsetHeight-savedProfilesList.clientHeight);
+      }
+    }
+  }
+  function fitProfileList(){
+    if(savedProfilesList.hidden)return;
+    const anchor=savedProfiles.getBoundingClientRect();
+    const available=anchor.top-dialog.getBoundingClientRect().top-12;
+    const style=savedProfilesList.style;
+    style.left=`${anchor.left}px`;
+    style.width=`${anchor.width}px`;
+    style.bottom=`${window.innerHeight-anchor.top+6}px`;
+    style.setProperty('--profile-menu-room',`${Math.max(0,available)}px`);
+  }
+  function editSavedProfile(action,id,name,button){
+    if(profileBusy||applying||!info||!advancedToggle.checked)return;
+    if(action==='rename')beginProfileRename(button,id,name);
+    else manageProfile({action,id},name);
+  }
+  function beginProfileRename(button,id,name){
+    cancelProfileRename?.();
+    const row=button.closest('.settings-saved-profile-row');
+    const previous=[...row.children];
+    const editor=make('div','settings-saved-profile-edit');
+    const input=make('input','settings-control settings-profile-rename-input');
+    input.type='text';input.value=name;input.maxLength=120;input.autocomplete='off';
+    input.setAttribute('aria-label','Profile name');
+    const save=make('button','settings-profile-action','Save');save.type='button';
+    const cancel=make('button','settings-profile-action','Cancel');cancel.type='button';
+    function revert(){
+      row.replaceChildren(...previous);
+      cancelProfileRename=null;
+    }
+    function dismiss(){revert();button.focus({preventScroll:true});}
+    function submit(){
+      if(profileBusy)return;
+      const updated=input.value.trim();
+      if(!updated){status.textContent='Enter a profile name.';input.focus({preventScroll:true});return;}
+      if(updated===name){dismiss();return;}
+      manageProfile({action:'rename',id,name:updated},name);
+    }
+    editor.addEventListener('keydown',event=>{
+      if(event.key==='Escape'){
+        event.preventDefault();event.stopPropagation();dismiss();
+      }else if(event.target===input&&event.key==='Enter'&&!event.isComposing){
+        event.preventDefault();submit();
+      }
+    });
+    save.addEventListener('click',submit);
+    cancel.addEventListener('click',dismiss);
+    cancelProfileRename=revert;
+    editor.append(input,save,cancel);
+    row.replaceChildren(editor);
+    input.focus({preventScroll:true});input.select();
+  }
+  function savedProfileSummary(profile){
+    return typeof profile?.id==='string'&&typeof profile.name==='string';
+  }
+  async function manageProfile(request,oldName){
+    if(profileBusy||applying||!info||!advancedToggle.checked)return;
+    const {action,id}=request;
+    const startingInfo=info;
+    const focused=document.activeElement;
+    const restoreFocus=savedProfilesList.contains(focused);
+    const renameInput=action==='rename'?savedProfilesList.querySelector('.settings-profile-rename-input'):null;
+    profileBusy=true;
+    syncProfile();
+    apply.disabled=true;
+    reset.disabled=true;
+    status.textContent='Updating saved profiles…';
+    try{
+      const response=await fetch(`${endpoint}/profiles`,{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request),
+      });
+      const result=await response.json();
+      if(info!==startingInfo)return;
+      if(!response.ok)throw Error(result.error||'Unable to update saved profiles');
+      const profile=result.profile;
+      if(!Array.isArray(result.profiles)||!result.profiles.every(savedProfileSummary)
+        ||(action!=='delete'&&!savedProfileSummary(profile))){
+        throw Error('Unable to read saved profiles');
+      }
+      if(action==='load'){
+        const overrides=profile.overrides;
+        if(!overrides||typeof overrides!=='object'||Array.isArray(overrides)
+          ||Object.values(overrides).some(entries=>!Array.isArray(entries)||entries.some(entry=>!Array.isArray(entry)))){
+          throw Error('Unable to read saved profiles');
+        }
+        buildAdvanced(overrides);
+        draftProfileId=profile.id;
+        profileApplyRequested=true;
+        setProfilesOpen(false);
+      }
+      info.saved_profiles=result.profiles;
+      delete info.saved_profiles_error;
+      renderSavedProfiles();
+      if(action==='create')status.textContent=`Saved profile “${profile.name}”.`;
+      if(action==='load')status.textContent=`Loaded “${profile.name}” into the form. Apply to use it.`;
+      if(action==='rename')status.textContent=`Renamed profile to “${profile.name}”.`;
+      if(action==='delete')status.textContent=`Deleted profile “${oldName}”.`;
+    }catch(error){
+      if(info===startingInfo)status.textContent=error.message;
+    }finally{
+      profileBusy=false;
+      if(info===startingInfo){
+        const message=status.textContent;
+        changed();
+        status.textContent=message;
+        if(dialog.open&&(restoreFocus||action==='load'||renameInput)){
+          const replacement=!savedProfilesList.hidden&&Array.from(savedProfilesList.querySelectorAll('button')).find(button=>
+            button.dataset.profileId===id&&button.dataset.profileAction===action);
+          const target=renameInput?.isConnected?renameInput:replacement||(profileSelect.disabled?profileAdd:profileSelect);
+          target.focus({preventScroll:true});
+        }
+      }
+    }
+  }
   function setSearch(open){
     search.parentElement.hidden=!open;
     searchToggle.setAttribute('aria-expanded',String(open));
@@ -331,11 +497,17 @@
   }
   function syncProfile(){
     const active=advancedToggle.checked;
+    const busy=applying||profileBusy;
     advancedPanel.hidden=!active;
     normalPanel.hidden=active;
-    advancedPanel.disabled=applying||!active;
-    normalPanel.disabled=applying||active;
-    advancedToggle.disabled=applying||(!active&&!advancedControls.size);
+    advancedPanel.disabled=busy||!active;
+    normalPanel.disabled=busy||active;
+    advancedToggle.disabled=busy||(!active&&!advancedControls.size);
+    profileAdd.hidden=!active;
+    profileAdd.disabled=busy||!active||!advancedControls.size||!!info.saved_profiles_error;
+    savedProfiles.hidden=!active;
+    savedProfiles.disabled=busy||!active;
+    if(!active)setProfilesOpen(false);
     const method=controls.get('spec_method').value;
     for(const key of ['draft_model','draft_tokens','draft_min']){
       const field=controls.get(key);
@@ -421,7 +593,10 @@
     fillNormal(config);
     if(advancedToggle){
       advancedToggle.checked=!!config.advanced?.enabled;
+      draftProfileId=config.advanced?.profile_id||null;
+      profileApplyRequested=false;
       buildAdvanced(config.advanced?.overrides||{});
+      renderSavedProfiles();
     }
     changed();
   }
@@ -433,18 +608,23 @@
     if(loraList)out.loras=Array.from(loraList.children,row=>row.readValue());
     return out;
   }
-  function values(){
-    if(isImage)return normalValues();
-    if(!advancedToggle.checked){
-      return {...normalValues(),advanced:{enabled:false,overrides:info.config.advanced?.overrides||{}}};
-    }
+  function advancedValues(){
     const overrides={...loadedOverrides};
     for(const [key,read] of advancedControls){
       const entries=read();
       if(entries.length)overrides[key]=entries;
       else delete overrides[key];
     }
-    return {advanced:{enabled:true,overrides}};
+    return overrides;
+  }
+  function values(){
+    if(isImage)return normalValues();
+    if(!advancedToggle.checked){
+      return {...normalValues(),advanced:{enabled:false,overrides:info.config.advanced?.overrides||{}}};
+    }
+    const advanced={enabled:true,overrides:advancedValues()};
+    if(draftProfileId)advanced.profile_id=draftProfileId;
+    return {advanced};
   }
   function profileChanged(current){
     const saved=info.config.advanced||{enabled:false,overrides:{}};
@@ -455,7 +635,7 @@
       ||Object.keys(after).some(key=>JSON.stringify(after[key])!==JSON.stringify(before[key]));
   }
   function changed(){
-    if(!info||applying){apply.disabled=true;return;}
+    if(!info||applying||profileBusy){apply.disabled=true;return;}
     syncResolutionPresets();
     if(!isImage){
       syncProfile();
@@ -467,18 +647,24 @@
     const current=values();
     const diff=Object.keys(current).filter(key=>key!=='advanced'&&JSON.stringify(current[key])!==JSON.stringify(info.config[key]));
     const profileChangedSinceSave=!isImage&&profileChanged(current.advanced);
-    const dirty=diff.length>0||profileChangedSinceSave;
-    const reload=profileChangedSinceSave||diff.some(key=>!info.runtime.includes(key));
+    const selectionPending=current.advanced?.enabled&&(profileApplyRequested
+      ||(current.advanced.profile_id||null)!==(info.config.advanced?.profile_id||null));
+    const dirty=diff.length>0||profileChangedSinceSave||selectionPending;
+    const reload=profileChangedSinceSave||selectionPending||diff.some(key=>!info.runtime.includes(key));
     apply.disabled=!dirty||!form.checkValidity()||info.loading;
     apply.textContent=reload?'Apply & reload':'Apply';
-    status.textContent=dirty?(reload?'Model will reload.':(isImage?'Applies to the next image.':'Applies to the next response.'))
+    const nextAction=isImage?'Applies to the next image.':'Applies to the next response.';
+    status.textContent=dirty?(reload?'Model will reload.':nextAction)
       :(advancedToggle&&!advancedControls.size?(info.advanced_error||'Advanced settings are currently unavailable.'):'');
   }
   async function load(){
-    if(applying)return;
+    if(applying||profileBusy)return;
     status.textContent='Loading settings…'; apply.disabled=true; reset.disabled=true;
     info=null;
-    if(advancedToggle){normalPanel.disabled=true;advancedPanel.disabled=true;advancedToggle.disabled=true;}
+    if(advancedToggle){
+      normalPanel.disabled=true;advancedPanel.disabled=true;advancedToggle.disabled=true;
+      profileAdd.disabled=true;savedProfiles.disabled=true;
+    }
     try{
       const response=await fetch(endpoint,{cache:'no-store'});
       if(!response.ok)throw Error('Settings unavailable');
@@ -488,6 +674,21 @@
   }
   build();
   if(search){
+    profileAdd.addEventListener('click',()=>manageProfile({action:'create',overrides:advancedValues()}));
+    profileSelect.addEventListener('click',()=>setProfilesOpen(savedProfilesList.hidden));
+    settingsBody.addEventListener('scroll',fitProfileList,{passive:true});
+    window.addEventListener('resize',fitProfileList);
+    document.addEventListener('pointerdown',event=>{
+      if(!savedProfilesList.hidden&&!savedProfiles.contains(event.target))setProfilesOpen(false);
+    });
+    savedProfiles.addEventListener('focusout',event=>{
+      if(event.relatedTarget&&!savedProfiles.contains(event.relatedTarget))setProfilesOpen(false);
+    });
+    savedProfiles.addEventListener('keydown',event=>{
+      if(event.key!=='Escape'||savedProfilesList.hidden)return;
+      event.preventDefault();event.stopPropagation();
+      setProfilesOpen(false);profileSelect.focus();
+    });
     searchToggle.addEventListener('click',()=>setSearch(search.parentElement.hidden));
     search.addEventListener('input',filterSettings);
     search.addEventListener('search',filterSettings);
@@ -496,23 +697,28 @@
     });
     searchClear.addEventListener('click',()=>{search.value='';filterSettings();search.focus();});
     dialog.addEventListener('close',()=>{
+      setProfilesOpen(false);
       search.parentElement.hidden=true;
       searchToggle.setAttribute('aria-expanded','false');
       search.value='';
       filterSettings();
     });
-    advancedToggle.addEventListener('change',()=>{dialog.querySelector('.llama-settings-body').scrollTop=0;});
+    advancedToggle.addEventListener('change',()=>{settingsBody.scrollTop=0;});
   }
   document.querySelector(buttonId).addEventListener('click',load);
   form.addEventListener('input',changed);
   reset.onclick=()=>{
-    if(!info||applying)return;
-    if(advancedToggle?.checked)buildAdvanced({});
+    if(!info||applying||profileBusy)return;
+    if(advancedToggle?.checked){
+      buildAdvanced({});
+      draftProfileId=null;profileApplyRequested=false;
+      renderSavedProfiles();
+    }
     else fillNormal(info.defaults);
     changed();
   };
   form.addEventListener('submit',async e=>{
-    e.preventDefault();if(!info||applying||apply.disabled||!form.checkValidity())return;
+    e.preventDefault();if(!info||applying||profileBusy||apply.disabled||!form.checkValidity())return;
     const candidate=values();
     applying=true;apply.disabled=true;reset.disabled=true;
     status.textContent=apply.textContent.includes('reload')?'Reloading model…':'Applying…';

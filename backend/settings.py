@@ -3,6 +3,11 @@ import json
 import pathlib
 import tempfile
 
+if __package__:
+    from . import llama_profiles
+else:
+    import llama_profiles
+
 ROOT = pathlib.Path(__file__).resolve().parent
 MODELS = ROOT / 'models'
 FILE = ROOT / 'settings.json'
@@ -30,17 +35,26 @@ SPEC_METHODS = ('none','draft-mtp','draft-simple','draft-eagle3','draft-dflash',
 CHOICES = {'spec_method':SPEC_METHODS,'gpu_mode':('vram-first','auto'),'flash_attention':('on','auto','off'),
            'cache_k':('f16','q8_0','q4_0','q4_1','q5_0','q5_1'),
            'cache_v':('f16','q8_0','q4_0','q4_1','q5_0','q5_1')}
-def validate(data,check_files=True):
-    if not isinstance(data,dict) or set(data) - (set(DEFAULTS)|{'advanced'}):
-        raise ValueError('Unknown setting')
-    advanced = data.get('advanced', {'enabled':False,'overrides':{}})
-    if not isinstance(advanced,dict) or set(advanced) != {'enabled','overrides'} or type(advanced['enabled']) is not bool or not isinstance(advanced['overrides'],dict):
+
+def validate_advanced(advanced):
+    required={'enabled','overrides'}
+    if not isinstance(advanced,dict) or not required <= advanced.keys() <= (required|{'profile_id'}):
         raise ValueError('Invalid advanced profile')
+    if type(advanced['enabled']) is not bool or not isinstance(advanced['overrides'],dict):
+        raise ValueError('Invalid advanced profile')
+    if 'profile_id' in advanced and not llama_profiles.valid_id(advanced['profile_id']):
+        raise ValueError('Invalid saved profile ID')
     for rows in advanced['overrides'].values():
         if not isinstance(rows,list):raise ValueError('Invalid advanced option occurrences')
         for row in rows:
             if not isinstance(row,list) or not row or not all(isinstance(arg,str) for arg in row):
                 raise ValueError('Invalid advanced option arguments')
+
+def validate(data,check_files=True):
+    if not isinstance(data,dict) or set(data) - (set(DEFAULTS)|{'advanced'}):
+        raise ValueError('Unknown setting')
+    advanced = data.get('advanced', {'enabled':False,'overrides':{}})
+    validate_advanced(advanced)
     check_files=check_files and not advanced['enabled']
     result = {**DEFAULTS, **data, 'advanced':advanced}
     for key,value in result.items():
@@ -82,33 +96,30 @@ def load():
 def advanced_enabled(config):
     return config.get('advanced',{}).get('enabled',False)
 
+def advanced_overrides(config):
+    advanced=config['advanced']
+    overrides=advanced['overrides']
+    if 'profile_id' in advanced:return llama_profiles.available_overrides(overrides,ROOT)
+    return overrides
+
 def profile_candidate(current, updates):
     if not isinstance(updates,dict) or set(updates) - (set(DEFAULTS)|{'advanced'}):
         raise ValueError('Unknown setting')
     advance=updates.get('advanced',{'enabled':False,'overrides':{}})
-    if not isinstance(advance,dict) or set(advance) != {'enabled','overrides'} or type(advance['enabled']) is not bool:
-        raise ValueError('Invalid advanced profile')
+    validate_advanced(advance)
     if advance['enabled']:
         return validate({**current,'advanced':advance})
     ordinary={k:v for k,v in updates.items() if k!='advanced'}
-    return validate({**current,**ordinary,'advanced':{'enabled':False,'overrides':current.get('advanced',{}).get('overrides',{})}})
+    saved_advanced={'overrides':{},**current.get('advanced',{}),'enabled':False}
+    return validate({**current,**ordinary,'advanced':saved_advanced})
 
 def configured(data):
     if not advanced_enabled(data):return bool(data['model'])
-    options=data['advanced']['overrides']
-    # Without a direct model, llama-server can obtain it remotely, use an
-    # upstream preset or serve a directory as a model router.
-    sources=('--model','--model-url','--hf-repo','--docker-repo','--models-dir','--models-preset')
-    for option,rows in options.items():
-        if not rows:continue
-        if option in sources and len(rows[-1])==2 and rows[-1][1]:return True
-        if option=='--spec-default' or (option.startswith(('--fim-','--embd-','--gpt-oss-','--vision-')) and option.endswith(('-default','-spec'))):
-            return True
-    return False
+    return llama_profiles.model_configured(advanced_overrides(data))
 
 def missing_paths(data):
     if advanced_enabled(data):
-        options=data['advanced']['overrides']
+        options=advanced_overrides(data)
         missing=[]
         for flag in ('--model','--mmproj','--spec-draft-model'):
             rows=options.get(flag)

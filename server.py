@@ -3,7 +3,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import hashlib, os, http.client
 import json, urllib.request, urllib.error, threading, signal, time, uuid
-from backend import engine, llama_client, llama_options, settings, voice_capture, chat_history, chat_tools, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery, html_edit
+from backend import engine, llama_client, llama_options, llama_profiles, settings, voice_capture, chat_history, chat_tools, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery, html_edit
 from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parent / 'web'
@@ -72,11 +72,18 @@ def settings_info():
     except RuntimeError as error:
         options=[]
         catalog_error=str(error)
+    try:
+        saved_profiles=llama_profiles.summaries(settings.ROOT)
+        saved_profiles_error=None
+    except (OSError,ValueError) as error:
+        saved_profiles=[]
+        saved_profiles_error=str(error)
     return {'config': config, 'defaults': settings.DEFAULTS,
             'runtime': sorted(settings.RUNTIME),
             'version': version.name if version else None,
             'profile': engine.active_profile,
             'advanced_options':options,'advanced_error':catalog_error,
+            'saved_profiles':saved_profiles,'saved_profiles_error':saved_profiles_error,
             'loading': loading}
 
 
@@ -99,6 +106,29 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def saved_llama_profiles(self):
+        origin=self.headers.get('Origin')
+        if not self.is_desktop() or (origin and origin!=f'http://{self.headers.get("Host")}'):
+            return self.json_response(403,{'error':'Desktop authorization required.'})
+        if self.headers.get_content_type()!='application/json':
+            return self.json_response(415,{'error':'Expected JSON'})
+        try:
+            length=int(self.headers.get('Content-Length','0'))
+            if not 0<length<=524288:raise ValueError('Invalid payload size')
+            data=json.loads(self.rfile.read(length))
+            if not isinstance(data,dict):raise ValueError('Invalid profile request')
+            action=data.get('action')
+            if action not in ('create','load','rename','delete'):raise ValueError('Unknown profile operation')
+            overrides=None
+            if action=='create':
+                options=llama_options.catalog(engine.current())
+                if not options:raise ValueError('The llama.cpp options are unavailable until the engine is installed.')
+                overrides=llama_options.validate_overrides(data.get('overrides'),options)
+            result=llama_profiles.manage(settings.ROOT,action,profile_id=data.get('id'),name=data.get('name'),overrides=overrides)
+        except (ValueError,TypeError,OSError,RuntimeError) as error:
+            return self.json_response(400,{'error':str(error)})
+        return self.json_response(200,result)
 
     def apply_settings(self):
         global config, loading, process, sleeping, last_activity
@@ -130,7 +160,8 @@ class Handler(SimpleHTTPRequestHandler):
             except (ValueError,TypeError,OSError,RuntimeError) as error:
                 return self.json_response(400, {'error':str(error)})
             changed = {k for k in candidate if candidate[k] != old.get(k)}
-            restart = bool(changed - settings.RUNTIME)
+            named_profile=settings.advanced_enabled(candidate) and 'profile_id' in candidate['advanced']
+            restart = bool(changed - settings.RUNTIME or named_profile)
             if not restart or sleeping:
                 try:
                     config = settings.save(candidate)
@@ -306,6 +337,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.voice_request()
         if self.path == '/api/image/settings':
             return self.apply_image_settings()
+        if self.path == '/api/settings/profiles':
+            return self.saved_llama_profiles()
         if self.path == '/api/settings':
             return self.apply_settings()
         if self.path != '/v1/chat/completions':
