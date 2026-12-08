@@ -1,0 +1,179 @@
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -447,6 +447,10 @@
+                         const common_chat_session_params &   params = {});
+
+     const common_chat_prompt & prompt() const { return prompt_parts; }
++    void replace_prompt(common_chat_session && source) {
++        prompt_parts = std::move(source.prompt_parts);
++        media_marker_text = std::move(source.media_marker_text);
++    }
+     common_chat_format       format()   const { return parser_params.format; }
+     const common_chat_msg &  msg()      const { return result; }
+     const common_peg_arena & parser()   const { return parser_params.parser; }
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1762,6 +1762,36 @@
+     session_params.echo = json_value(body, "echo", false);
+     session_params.media_marker = media_marker;
+     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
++    const bool scoped_tools = has_tools && json_value(body, "quantru_scoped_tools", false);
++    const auto scoped = json_value(body, "quantru_tool_instructions", std::string());
++    if (scoped_tools || !scoped.empty()) {
++        // Render temporary instructions with the current user input. The
++        // original session retains the native tool parser and grammar.
++        auto latest = std::find_if(inputs.messages.rbegin(), inputs.messages.rend(),
++                                   [](const common_chat_msg & message) { return message.role == "user"; });
++        if (latest == inputs.messages.rend()) {
++            throw std::invalid_argument("Tools require a current user message.");
++        }
++        std::string instructions;
++        if (scoped_tools) {
++            instructions = "\n\nCallable tools for this request (JSON schema): " + tools.dump();
++            instructions += "\nWhen useful, call a listed function using the model's tool call format.";
++        }
++        if (!scoped.empty()) {
++            instructions += "\n\n" + scoped;
++        }
++        if (latest->content_parts.empty()) {
++            latest->content += instructions;
++        } else {
++            latest->content_parts.push_back({"text", instructions, ""});
++        }
++        if (scoped_tools) {
++            inputs.tools.clear();
++            inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
++        }
++        auto scoped_prompt = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
++        out_session.replace_prompt(std::move(scoped_prompt));
++    }
+
+     llama_params["prompt"] = out_session.prompt().str();
+
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5293,6 +5293,71 @@
+ // server_routes
+ //
+
++// The caller holds a private, random revision identifier. A completion stores the
++// accepted messages so subsequent requests can reference their unchanged prefix.
++void server_routes::expand_quantru_messages(json & body) {
++    if (!body.contains("quantru_continuation")) {
++        return;
++    }
++    const auto & continuation = body.at("quantru_continuation");
++    const std::string id = continuation.at("id").get<std::string>();
++    const std::string previous = json_value(continuation, "previous", std::string());
++    const size_t keep = continuation.at("keep").get<size_t>();
++    if (previous.empty() && keep == 0) {
++        return;
++    }
++    std::lock_guard<std::mutex> lock(quantru_mutex);
++    const auto chat = std::find_if(quantru_conversations.rbegin(), quantru_conversations.rend(),
++        [&](const auto & entry) { return entry.first == id; });
++    if (chat == quantru_conversations.rend()) {
++        throw std::invalid_argument("Quantru conversation context is unavailable.");
++    }
++    const auto & revisions = chat->second;
++    const auto found = std::find_if(revisions.rbegin(), revisions.rend(),
++        [&](const auto & state) { return state.first == previous; });
++    auto & suffix = body.at("messages");
++    if (found == revisions.rend() || keep > found->second.size() || !suffix.is_array()) {
++        throw std::invalid_argument("Quantru conversation context is unavailable.");
++    }
++    json messages = json::array();
++    const auto & prefix = found->second;
++    for (size_t i = 0; i < keep; ++i) {
++        messages.push_back(prefix.at(i));
++    }
++    for (auto & message : suffix) {
++        messages.push_back(std::move(message));
++    }
++    suffix = std::move(messages);
++}
++
++void server_routes::remember_quantru_messages(const json & continuation, json messages) {
++    const std::string id = continuation.at("id").get<std::string>();
++    const std::string revision = continuation.at("revision").get<std::string>();
++    const auto valid_key = [](const std::string & key) {
++        return key.size() == 32 && key.find_first_not_of("0123456789abcdef") == std::string::npos;
++    };
++    if (!valid_key(id) || !valid_key(revision)) {
++        throw std::invalid_argument("Invalid Quantru conversation context identifier.");
++    }
++    std::lock_guard<std::mutex> lock(quantru_mutex);
++    const auto chat = std::find_if(quantru_conversations.begin(), quantru_conversations.end(),
++        [&](const auto & entry) { return entry.first == id; });
++    quantru_revisions_t revisions;
++    if (chat != quantru_conversations.end()) {
++        revisions = std::move(chat->second);
++        quantru_conversations.erase(chat);
++    }
++    // Keep one previous revision so a dropped HTTP response can be retried.
++    if (revisions.size() == 2) {
++        revisions.pop_front();
++    }
++    revisions.emplace_back(revision, std::move(messages));
++    if (quantru_conversations.size() == 32) {
++        quantru_conversations.pop_front();
++    }
++    quantru_conversations.emplace_back(id, std::move(revisions));
++}
++
+ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             const server_http_req & req,
+             server_task_type type,
+@@ -5692,6 +5757,7 @@
+         { "is_sleeping",                 is_sleeping },
+         { "cors_proxy_enabled",          params.ui_mcp_proxy },
+         { "ui_agent",                    params.ui_agent },
++        { "quantru_continuation",         1 },
+     };
+
+     if (!params.server_connect_code.empty()) {
+@@ -6016,6 +6082,12 @@
+         auto res = create_response();
+         std::vector<raw_buffer> files;
+         json body = json::parse(req.body);
++        expand_quantru_messages(body);
++        const bool incremental = body.contains("quantru_continuation");
++        json original;
++        if (incremental) {
++            original = body.at("messages");
++        }
+         common_chat_session session;
+         json body_parsed = oaicompat_chat_params_parse(
+             ctx_server.vocab,
+@@ -6023,6 +6095,9 @@
+             meta->chat_params,
+             files,
+             session);
++        if (incremental) {
++            remember_quantru_messages(body.at("quantru_continuation"), std::move(original));
++        }
+         return handle_completions_impl(
+             req,
+             SERVER_TASK_TYPE_COMPLETION,
+@@ -7242,6 +7317,7 @@
+     switch (res_type) {
+         case TASK_RESPONSE_TYPE_OAI_CHAT:
+             {
++                expand_quantru_messages(body);
+                 is_oai = true;
+             } break;
+         case TASK_RESPONSE_TYPE_OAI_RESP:
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -162,6 +162,11 @@
+     std::unique_ptr<server_res_generator> handle_rerank_impl(const server_http_req & req);
+     std::unique_ptr<server_res_generator> handle_tts_impl(const server_http_req & req, json body);
+     std::unique_ptr<server_res_generator> handle_count_tokens(const server_http_req & req, task_response_type res_type);
++    void expand_quantru_messages(json & body);
++    void remember_quantru_messages(const json & continuation, json messages);
++    std::mutex quantru_mutex;
++    using quantru_revisions_t = std::deque<std::pair<std::string, json>>;
++    std::deque<std::pair<std::string, quantru_revisions_t>> quantru_conversations;
+
+     // using unique_ptr to allow late initialization of const
+     std::unique_ptr<const server_context_meta> meta;

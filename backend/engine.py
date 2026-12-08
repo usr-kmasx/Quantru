@@ -12,12 +12,17 @@ API = 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10'
 def current():
     p = ROOT / 'current'
     return p.resolve() if p.is_symlink() and p.exists() else None
+
+def continuation_engine(tag):
+    path = ROOT / 'continuation' / tag
+    return path if (path / 'llama-server').is_file() else None
+
 release_lock=threading.RLock()
 
-def update():
-    with release_lock:return _update()
+def update(*, preserve_continuation=False):
+    with release_lock:return _update(preserve_continuation)
 
-def _update():
+def _update(preserve_continuation=False):
     req = urllib.request.Request(API, headers={'User-Agent':'Quantru'})
     with urllib.request.urlopen(req, timeout=20) as r:
         releases = json.load(r)
@@ -27,6 +32,9 @@ def _update():
     old = current()
     if old and re.fullmatch(r'b[0-9]+', old.name) and int(old.name[1:]) >= int(tag[1:]):
         print('llama.cpp up to date:', old.name, flush=True)
+        return old
+    if preserve_continuation and old and continuation_engine(old.name) and not continuation_engine(tag):
+        print('llama.cpp update waiting for a matching continuation engine:', tag, flush=True)
         return old
     dest = ROOT / tag
     if not dest.exists():
@@ -91,7 +99,7 @@ def prune_obsolete(confirmed):
             except OSError as e:print('Release cleanup deferred:',e,flush=True)
 
 def check_update():
-    try: update()
+    try: update(preserve_continuation=True)
     except Exception as e: print('Update check failed:',e,flush=True)
 def speculative_args(c):
     method = c['spec_method']
@@ -154,7 +162,7 @@ def stop_failed(process):
         process.kill()
         process.wait()
 
-def start_advanced(config,version,env):
+def start_advanced(config,version,env,release):
     global active_endpoint, active_profile, active_properties
     options=llama_options.validate_overrides(settings.advanced_overrides(config),llama_options.catalog(version))
     server=llama_client.from_overrides(options,env,ROOT)
@@ -176,7 +184,7 @@ def start_advanced(config,version,env):
         context=props.get('default_generation_settings',{}).get('n_ctx')
         if type(context) is not int or context<=0:
             raise RuntimeError('llama.cpp did not report the active context length.')
-        prune_obsolete(version)
+        prune_obsolete(release)
         active_endpoint,active_properties,active_profile=server,props,'advanced'
         return process
     except Exception:
@@ -188,12 +196,13 @@ def start(config=None, check_updates=True):
     clear_active()
     c = settings.validate(config if config is not None else settings.load())
     if not settings.configured(c):raise ValueError('Choose a chat model in llama.cpp settings first.')
-    version = current()
-    if version is None: version = update()
+    release = current()
+    if release is None: release = update()
     elif check_updates and c['auto_update']: threading.Thread(target=check_update,daemon=True).start()
+    version = continuation_engine(release.name) or release
     env = os.environ.copy()
     env['LD_LIBRARY_PATH'] = str(version) + ':' + env.get('LD_LIBRARY_PATH','')
-    if settings.advanced_enabled(c):return start_advanced(c,version,env)
+    if settings.advanced_enabled(c):return start_advanced(c,version,env,release)
     model = pathlib.Path(c['model'])
     mmproj = pathlib.Path(c['mmproj']) if c['mmproj'] else None
     env['GGML_VK_VISIBLE_DEVICES'] = '0'
@@ -231,7 +240,7 @@ def start(config=None, check_updates=True):
             wait_until_healthy(process,llama_client.endpoint(PORT))
             print('Active profile:',name,flush=True)
             active_profile = name
-            prune_obsolete(version)
+            prune_obsolete(release)
             return process
         except Exception as e:
             print(name,'failed:',e,flush=True)

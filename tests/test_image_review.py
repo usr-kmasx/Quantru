@@ -57,6 +57,7 @@ class ImageReviewTests(unittest.TestCase):
         with (patch.object(server,'active_requests',1),patch.object(server,'image_busy',False),
               patch.object(server,'process',None),patch.object(server,'stop_engine'),
               patch.object(server.engine,'start',return_value=object()),
+              patch.object(server.llama_continuation,'for_chat',return_value=None),
               patch.object(server.voice_capture,'session',None),
               patch.object(image_generation,'available',return_value=True),
               patch.object(image_generation,'reference_catalog',return_value={}),

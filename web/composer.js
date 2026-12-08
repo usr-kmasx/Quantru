@@ -319,7 +319,8 @@ function consumeImageTag(){
   }
 }
 function updateImageHint(){
-  imageChip.hidden=!imageToolAvailable||!imageToolEnabled||!!htmlEditTarget;
+  imageChip.hidden=!imageToolEnabled||!!htmlEditTarget;
+  imageChip.title=imageToolAvailable?'':'Image backend unavailable';
   imageRemove.disabled=busy;
   imageHint.hidden=!imageToolAvailable||busy||imageToolEnabled||!!htmlEditTarget||!imagePartial.test(input.value);
 }
@@ -338,13 +339,12 @@ async function refreshImageTool(){
     if(request!==imageStatusRequest)return;
     imageToolAvailable=!!data.available;
     if(imageToolAvailable)consumeImageTag();
-    else if(!busy&&imageToolEnabled)setImageTool(false);
     update();
   }catch(_){}
 }
 refreshImageTool();
 setInterval(refreshImageTool,5000);
-// Shell permission is explicit and applies only to the next submitted request.
+// Capture the selected mode when sending a message.
 const shellHint=document.createElement('button');
 shellHint.type='button';shellHint.className='image-tool-hint';shellHint.hidden=true;
 shellHint.textContent='@shell — Local terminal access';
@@ -867,7 +867,6 @@ form.addEventListener('submit', async e => {
   if(incompatibility){status.textContent=incompatibility;return;}
   if ((!text && (htmlEditTarget || !selectedFiles.length)) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active')) return;
   const turn = {text,files:selectedFiles.slice(),content:null,answer:'',html_edit:!!htmlEditTarget,htmlTarget:htmlEditTarget};
-  setHtmlEditTarget(null);
   cancelEdit();
   turns.push(turn);
   selectedFiles = [];
@@ -892,6 +891,7 @@ async function generate(turn, addUser) {
   status.textContent = modelSleeping ? 'Loading model…' : '';
   const text = turn.text;
   const pending = turn.files;
+  const selectedHtmlTarget = turn.htmlTarget;
   if (addUser) {
   const userBubble = bubble('user','');
   turn.userBubble = userBubble;
@@ -926,7 +926,7 @@ async function generate(turn, addUser) {
   const reply = bubble('assistant','…');
   turn.reply = reply;
   reply.classList.add('streaming');
-  let outcome='complete',persisted=false,sawDone=false;
+  let outcome='complete',persisted=false,sawDone=false,htmlEditVersion=null;
   const record={answer:'',thinking:'',timeline:[],shell_runs:[],shell_drafts:{},status:'pending',generated_image:false};
   initResponseTimeline(turn);
   renderResponseTimeline(turn,record,true);
@@ -968,6 +968,7 @@ async function generate(turn, addUser) {
         }
         if(chunk.image_status)status.textContent=chunk.image_status;
         if(typeof chunk.html_edit_status==='string')status.textContent=chunk.html_edit_status;
+        if(typeof chunk.html_edit_version==='string')htmlEditVersion=chunk.html_edit_version;
         turn.generated_image=record.generated_image;
         renderResponseTimeline(turn,record,true);
         const error=chunk.shell_error||chunk.image_error||chunk.error;
@@ -990,7 +991,13 @@ async function generate(turn, addUser) {
       const index=turns.indexOf(turn);if(index>=0)turns.splice(index,1);
       historyNote.textContent='Message was not saved. Conversation will synchronize.';
     }
-    if(persisted)try{await saveFinish(turn,record.thinking,outcome,record.error);}catch(e){historyNote.textContent='Could not save response: '+e.message;}
+    if(persisted)try{
+      await saveFinish(turn,record.thinking,outcome,record.error);
+      if(htmlEditVersion&&selectedHtmlTarget?.block_id&&htmlEditTarget===selectedHtmlTarget){
+        setHtmlEditTarget({block_id:htmlEditVersion});
+        renderAttachments();
+      }
+    }catch(e){historyNote.textContent='Could not save response: '+e.message;}
     const keepFollowing = followLatest;
     cancelFollow();
     status.textContent='';

@@ -79,7 +79,6 @@ def view_image(session,args,reference=None,expected_digest=None,max_side=1024):
     except (OSError,ValueError,subprocess.TimeoutExpired) as e:
         return json.dumps({'status':'error','error':str(e)},ensure_ascii=False)
 
-OFF='Shell tool: OFF. Enable @shell in the composer to execute commands. Do not claim to have executed commands.'
 MAX_OUTPUT=65536
 lock=threading.RLock()
 sessions={}

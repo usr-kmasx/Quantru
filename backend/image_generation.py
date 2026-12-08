@@ -20,7 +20,6 @@ TOOL={'type':'function','function':{'name':'generate_image','description':'Gener
 INSTRUCTION = """Image tool: ON.
 When the user requests an image, call generate_image with a prompt faithfully based on the current user request.
 For edits, use the exact reference IDs from the available image list, and describe the requested changes while preserving unmentioned details. Do not invent reference IDs. For a fresh unrelated generation omit reference_ids. A text-only chat model can pass reference images without claiming to see them. Only native tool calls generate images. For another image, make another native call. Do not imitate tool results or claim success without a confirmed result. Image settings control resolution and sampling. For other requests, respond normally."""
-UNAVAILABLE_INSTRUCTION = "Image tool: OFF. Enable with @image in composer. Never fake generation."
 lock=threading.Lock()
 child=None
 

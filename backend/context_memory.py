@@ -45,9 +45,12 @@ def init(db):
         db.execute('INSERT INTO memory_schema VALUES(3)')
 
 class Engine:
-    def __init__(self, port, kwargs=None):
+    def __init__(self, port, kwargs=None, *, conversation=None, tool_instructions=None, tool_notice=None):
         self.server=llama_client.endpoint(port)
         self.kwargs=kwargs or {}
+        self.conversation=conversation
+        self.tool_instructions=tool_instructions
+        self.tool_notice=tool_notice
     def post(self,path,data,timeout=20):
         with self.server.open(path,data,timeout=timeout) as r:
             return json.load(r)
@@ -68,6 +71,12 @@ class Engine:
     def tokens(self,text):
         return len(self.post('/tokenize',{'content':text,'add_special':False,'parse_special':True})['tokens'])
     def count(self,messages,tools=None):
+        instructions=chat_tools.request_instructions(self.tool_instructions if tools else None,self.tool_notice)
+        if self.conversation is not None:
+            payload={'messages':messages}
+            if self.kwargs:payload['chat_template_kwargs']=self.kwargs
+            if tools:payload['tools']=tools
+            return self.conversation.count(payload,instructions)+16
         # Media embeddings are not counted by /tokenize. Reserve separately.
         projected=[]; media=0
         for m in messages:
@@ -84,6 +93,7 @@ class Engine:
         payload={'messages':projected}
         if self.kwargs:payload['chat_template_kwargs']=self.kwargs
         if tools:payload['tools']=tools
+        if instructions:payload['messages']=chat_tools.add_turn_instructions(projected,instructions)
         prompt=self.post('/apply-template',payload)['prompt']
         return self.tokens(prompt)+media+16
 
@@ -153,14 +163,12 @@ def relevant_html_excerpt(chat, rows, question):
             return 'Relevant excerpt from the latest HTML version '+reference+': '+json.dumps(excerpts,ensure_ascii=False)
     return None
 
-def pair(row, original=None, generated=None, *, append_permission=True):
+def pair(row, original=None, generated=None):
     text=row['text']
     if original is not None:
         text=original
     elif row['files']!='[]':
         text=(text+'\n[Earlier attachments omitted due to context limits.]').strip()
-    if append_permission:
-        text=chat_tools.append_context(text,row['tool_context'])
     messages=[{'role':'user','content':text}]
     prompt=row['image_prompt']
     if prompt is not None:
@@ -197,6 +205,14 @@ def turn_cost(engine, messages):
 
 def flatten(pairs):
     return [m for p in pairs for m in p]
+
+def drop_oldest_turn(messages):
+    users=(index for index,message in enumerate(messages) if message['role']=='user')
+    first=next(users,None)
+    second=next(users,None)
+    if second is None:return False
+    del messages[first:second]
+    return True
 
 STOP=set('a o as os um uma uns umas de da do das dos em no na nos nas por para com sem que qual quais como quando onde quem eu me meu minha voce você isso isto esse essa este esta foi ser sao são tem ter mais muito sobre e ou se the and for with from this that what how can you your are was were have has not'.split())
 
@@ -283,29 +299,18 @@ def filter_audio(value,audio,current=False):
     result.append({'type':'text','text':'[Audio attachment retained in history but not supported by this chat model.]'})
     return result
 
-def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_target=None,tool_context=None):
+def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_target=None,tool_context=None,tools=None,conversation=None,tool_notice=None):
     chat=archive.ident(chat);seq=archive.seqnum(seq)
     context=config['context']
-    engine=Engine(port,kwargs)
+    engine=Engine(port,kwargs,conversation=conversation,tool_instructions=tool_context,tool_notice=tool_notice)
     modalities=engine.modalities()
     vision=modalities.get('vision') is True
     audio=modalities.get('audio')
     current=filter_audio(filter_images(documents.model_content(archive.content(chat,seq)),vision,allow_image_reference,True),audio,True)
     current_text=current if isinstance(current,str) else ' '.join(p.get('text','') for p in current)
-    if html_target is not None:
-        selected='Selected HTML version for this turn: '+json.dumps(html_target,ensure_ascii=False)
-        current=current+'\n\n'+selected if isinstance(current,str) else [*current,{'type':'text','text':selected}]
-    current=chat_tools.append_context(current,tool_context)
     latest={'role':'user','content':current}
-    tools=html_edit.TOOLS if html_target is not None else chat_tools.TOOLS if tool_context is not None else None
-    def with_system(messages):
-        if tool_context is None:return messages
-        if messages[0]['role']=='system':
-            first={**messages[0],'content':chat_tools.INSTRUCTION+'\n\n'+messages[0]['content']}
-            return [first,*messages[1:]]
-        return [{'role':'system','content':chat_tools.INSTRUCTION},*messages]
     def count(messages):
-        return engine.count(with_system(messages),tools=tools)
+        return engine.count(messages,tools=tools)
     reserve=min(max(128,context//4),context//2)
     budget=context-reserve
     base=count([latest])
@@ -349,7 +354,7 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_targ
         # Read bounded candidate rows only. Large individual turns are not
         # silently truncated in the recent context; they remain searchable.
         rows=db.execute("""SELECT t.seq, CASE WHEN length(t.text)<=? THEN t.text END AS text,
-          CASE WHEN t.html_change IS NOT NULL OR length(t.answer)<=? THEN t.answer END AS answer,t.files,t.generation_id,t.timeline,t.html_change,t.tool_context,
+          CASE WHEN t.html_change IS NOT NULL OR length(t.answer)<=? THEN t.answer END AS answer,t.files,t.generation_id,t.timeline,t.html_change,
           length(CAST(t.content AS BLOB)) + COALESCE((SELECT sum(((length(b.data)+2)/3)*4) FROM attachment_links l JOIN attachment_blobs b ON b.digest=l.digest WHERE l.chat=t.chat AND l.seq=t.seq),0) AS content_size,g.prompt AS image_prompt,length(g.png) AS image_size,
           (SELECT group_concat(command_log,char(10)) FROM
            (SELECT CASE WHEN s.kind='view_all_images' THEN 'Inspected image directory: '||substr(s.command,1,1200)||char(10)||'Gallery lookup: read_gallery_results(seq='||s.seq||', idx='||s.idx||'). Resolve image numbers to exact paths; never guess.'||char(10)||'Status: '||s.status||char(10)||'Images analyzed: '||(SELECT count(*) FROM gallery_items i WHERE i.chat=s.chat AND i.seq=s.seq AND i.idx=s.idx AND i.status='viewed')||' of '||coalesce(s.gallery_total,0)||char(10)||'Historical observations (no image pixels attached): '||substr(s.output,-1500) WHEN s.kind='gallery_results' THEN 'Historical gallery lookup: '||substr(s.command,1,1200)||char(10)||'Retrieve exact paths again with read_gallery_results if needed.' WHEN s.kind='view_image' THEN 'Viewed image path: '||substr(s.command,1,1200)||char(10)||'Status: '||s.status||char(10)||'The image pixels are not attached to this historical context.'||char(10)||substr(s.output,-1500) ELSE 'Command: '||substr(s.command,1,1200)||char(10)||'Status: '||s.status||' exit='||coalesce(s.exit_code,'?')||char(10)||'Output: '||substr(s.output,-1500) END AS command_log
@@ -386,6 +391,19 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_targ
                 cost=count([trial])
                 if cost<=budget and len(json.dumps(trial).encode('utf-8'))<=64*1024*1024:
                     latest=trial;base=cost;direct_image_seq=candidate_row['seq']
+    if conversation is not None and conversation.turn is not None:
+        previous_seq,previous_generation,previous_messages=conversation.turn
+        if previous_seq==seq-1:
+            if not rows or rows[0]['seq']<previous_seq:
+                messages=previous_messages[:-1]+[latest]
+            elif rows[0]['generation_id']==previous_generation and rows[0]['answer'] is not None:
+                messages=previous_messages[:-1]+pair(rows[0],previous_messages[-1]['content'])+[latest]
+            else:
+                messages=None
+            if messages is not None:
+                if count(messages)>budget:
+                    raise ValueError('This chat is near the model context limit. Use a shorter message or start a new chat.')
+                return messages
     pairs=[];cutoff=seq
     recent_limit=max(base,budget-min(1024,context//6))
     # Fast per-turn tokenizer checks, then exact assembled template check.
@@ -422,7 +440,7 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_targ
         if vision and size and direct_image_seq is None and media_bytes+encoded_size<=64*1024*1024 and used+cost+2048<=budget:
             png=archive.generated_image(chat,row['seq'])
             if png and png.startswith(b'\x89PNG\r\n\x1a\n'):
-                candidate=pair(row,p[0]['content'],png,append_permission=False)
+                candidate=pair(row,p[0]['content'],png)
                 candidate_cost=turn_cost(engine,candidate)
                 if used+candidate_cost<=budget:
                     p,cost=candidate,candidate_cost
@@ -461,4 +479,4 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_targ
         elif pairs:pairs.pop(0)
         else:break
         messages=system_memory(summary,chosen)+flatten(pairs)+[latest]
-    return with_system(messages)
+    return messages

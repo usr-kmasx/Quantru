@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
+from contextlib import contextmanager
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import hashlib, os, http.client
 import json, urllib.request, urllib.error, threading, signal, time, uuid
-from backend import engine, llama_client, llama_options, llama_profiles, settings, voice_capture, chat_history, chat_tools, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery, html_edit
+from backend import engine, llama_client, llama_continuation, llama_options, llama_profiles, settings, voice_capture, chat_history, chat_tools, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery, html_edit
 from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parent / 'web'
@@ -31,12 +32,15 @@ def read_model_stream(response):
         yield line
 
 def stop_engine(p):
-    if p is not None and p.poll() is None:
-        p.terminate()
-        try: p.wait(timeout=10)
-        except Exception:
-            p.kill()
-            p.wait()
+    try:
+        if p is not None and p.poll() is None:
+            p.terminate()
+            try: p.wait(timeout=10)
+            except Exception:
+                p.kill()
+                p.wait()
+    finally:
+        llama_continuation.release(p)
 
 def unload_if_idle():
     global process, sleeping, loading
@@ -392,6 +396,35 @@ class Handler(SimpleHTTPRequestHandler):
                 self.headers.get('Origin')=='http://'+host and
                 self.headers.get_content_type()=='application/json')
 
+    def model_conversation(self):
+        return llama_continuation.for_chat(process,engine.connection(),getattr(self,'live_chat',None))
+
+    @contextmanager
+    def model_round(self,payload,timeout):
+        conversation=self.model_conversation()
+        first_round=getattr(self,'tool_mode_pending',False)
+        notice=chat_tools.deactivation_notice(self.live_chat,self.tool_mode) if first_round else None
+        active=getattr(self,'tool_instructions',None) if payload.get('tools') else None
+        instructions=chat_tools.request_instructions(active,notice)
+        if conversation is not None:
+            request=conversation.open('/v1/chat/completions',payload,timeout=timeout,tool_instructions=instructions,
+                                       turn=getattr(self,'conversation_turn',None))
+        else:
+            if instructions:
+                payload={**payload,'messages':chat_tools.add_turn_instructions(payload['messages'],instructions)}
+            request=llama_client.endpoint(engine.connection()).open('/v1/chat/completions',payload,timeout=timeout)
+        with request as response:
+            if first_round:
+                chat_tools.record_delivered_mode(self.live_chat,self.tool_mode)
+                self.tool_mode_pending=False
+                self.tool_notice=None
+            yield response
+
+    def context_counter(self,kwargs):
+        return context_memory.Engine(engine.connection(),kwargs,conversation=self.model_conversation(),
+                                     tool_instructions=getattr(self,'tool_instructions',None),
+                                     tool_notice=getattr(self,'tool_notice',None))
+
     def proxy_chat(self, current_config):
         shell_id=None
         session=None
@@ -462,39 +495,46 @@ class Handler(SimpleHTTPRequestHandler):
                     if diagnostics:
                         html_target.update(html_edit.diagnostic_context(html_source,diagnostics))
             tool_context=None
+            tools=None
             catalog=None
+            read_only=False
             if archive is not None:
-                if html_target is None and (payload.get('stream') or allow_shell or allow_image):
-                    supports_tools=context_memory.Engine(engine.connection()).supports_tools()
-                    if not supports_tools and (allow_shell or allow_image):
+                self.tool_mode=None
+                if html_target is not None:
+                    self.tool_mode='pencil'
+                    original_request=html_repair['request'] if html_repair else chat_history.user_text(live_chat,archive['seq'])
+                    read_only=(html_repair is None and html_edit.explicit_read_request(original_request)
+                               and not html_edit.explicit_edit_request(original_request))
+                    tools=[html_edit.SEARCH_TOOL,html_edit.READ_TOOL] if read_only else html_edit.TOOLS
+                    instruction=html_edit.READ_INSTRUCTION if read_only else html_edit.INSTRUCTION
+                    tool_context=('Selected HTML version for this turn: '+json.dumps(html_target,ensure_ascii=False)
+                                  +'\n\n'+instruction)
+                elif allow_shell or allow_image:
+                    self.tool_mode='shell' if allow_shell else 'image'
+                    if not context_memory.Engine(engine.connection()).supports_tools():
                         raise ValueError('The loaded chat template does not support native tool calls.')
-                    if supports_tools:
-                        if allow_image:catalog=image_generation.reference_catalog(archive['chat'],archive['seq'])
-                        tool_context=chat_tools.turn_context(allow_shell,allow_image,catalog,archive['seq'])
-                        self.tool_context=tool_context
+                    if allow_image:catalog=image_generation.reference_catalog(archive['chat'],archive['seq'])
+                    tools=chat_tools.SHELL_TOOLS if allow_shell else [image_generation.TOOL]
+                    tool_context=chat_tools.turn_context(allow_shell,allow_image,catalog,archive['seq'])
+                self.tool_instructions=tool_context
+                self.tool_mode_pending=live_chat is not None
+                self.tool_notice=chat_tools.deactivation_notice(live_chat,self.tool_mode) if live_chat else None
                 payload['messages']=context_memory.build(archive['chat'],archive['seq'],current_config,engine.connection(),kwargs,
-                    allow_image_reference=allow_image,html_target=html_target,tool_context=tool_context)
+                    allow_image_reference=allow_image,html_target=html_target,tool_context=tool_context,tools=tools,
+                    conversation=self.model_conversation(),tool_notice=self.tool_notice)
+                self.conversation_turn=(archive['seq'],owner,payload['messages'])
             if payload.get('stream'):payload['timings_per_token']=True
             if html_source is not None:
-                original_request=html_repair['request'] if html_repair else chat_history.user_text(live_chat,archive['seq'])
-                return self.html_edit_chat(payload,archive,owner,html_source,html_version,html_repair,original_request,current_config['context'])
+                return self.html_edit_chat(payload,archive,owner,html_source,html_version,html_repair,original_request,
+                                           current_config['context'],read_only)
             if allow_shell:
                 return self.shell_chat(payload,archive,current_config,session)
             if allow_image:
                 return self.image_chat(payload,archive,current_config,catalog)
-            if tool_context is not None:
-                payload.update(tools=chat_tools.TOOLS,tool_choice='auto')
-            else:
-                payload.pop('tools',None)
-                payload.pop('tool_choice',None)
-            if archive is not None and tool_context is None:
-                messages=payload['messages']
-                if messages and messages[0]['role']=='system':
-                    messages[0]['content']=image_generation.UNAVAILABLE_INSTRUCTION+'\n'+shell_tool.OFF+'\n\n'+messages[0]['content']
-                else:
-                    messages.insert(0,{'role':'system','content':image_generation.UNAVAILABLE_INSTRUCTION+'\n'+shell_tool.OFF})
+            payload.pop('tools',None)
+            payload.pop('tool_choice',None)
             stats=token_stats.TokenStats.for_engine(engine.connection()) if payload.get('stream') else token_stats.TokenStats()
-            with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',payload,timeout=300) as response:
+            with self.model_round(payload,300) as response:
                 self.send_response(response.status)
                 self.send_header('Content-Type', response.headers.get('Content-Type','application/json'))
                 self.end_headers()
@@ -507,7 +547,7 @@ class Handler(SimpleHTTPRequestHandler):
                         try:
                             chunk=json.loads(line[5:].strip())
                             if isinstance(chunk,dict):
-                                if tool_context is not None and any(
+                                if any(
                                     choice.get('finish_reason')=='tool_calls' or (choice.get('delta') or {}).get('tool_calls')
                                     for choice in (chunk.get('choices') or [])
                                 ):
@@ -563,30 +603,26 @@ class Handler(SimpleHTTPRequestHandler):
                         state='error' if entry['failed'] else 'complete' if entry['done'] else 'stopped'
                         chat_history.mutate('finish',{'chat':live_chat,'seq':entry['seq'],'generation_id':owner,
                             'answer':entry['answer'],'thinking':entry['thinking'],'status':state,'generation_stats':entry.get('generation_stats'),
-                            'html_failure':getattr(self,'html_failure',None),'html_change':getattr(self,'html_change',None),
-                            'tool_context':getattr(self,'tool_context',None)},authoritative=True)
+                            'html_failure':getattr(self,'html_failure',None),'html_change':getattr(self,'html_change',None)},authoritative=True)
                 except (ValueError,OSError) as e:print('Sync finish:',e,flush=True)
                 finally:chat_sync.finish(live_chat,owner)
 
-    def html_edit_chat(self,payload,archive,owner,source,version,repair,original_request,context):
+    def html_edit_chat(self,payload,archive,owner,source,version,repair,original_request,context,read_only=False):
         live_chat=self.live_chat
-        tools=html_edit.TOOLS
-        counter=context_memory.Engine(engine.connection(),payload.get('chat_template_kwargs'))
+        tools=[html_edit.SEARCH_TOOL,html_edit.READ_TOOL] if read_only else html_edit.TOOLS
+        counter=self.context_counter(payload.get('chat_template_kwargs'))
         base=[dict(message) for message in payload['messages']]
-        instruction=html_edit.INSTRUCTION+'\n'+image_generation.UNAVAILABLE_INSTRUCTION+'\n'+shell_tool.OFF
-        if base[0]['role']=='system':
-            base[0]['content']+='\n\n'+instruction
-        else:
-            base.insert(0,{'role':'system','content':instruction})
         exchanges=[]
         changes_in_turn=[]
         compacted=False
         round_number=0
         expected_edit=bool(repair) or html_edit.explicit_edit_request(original_request)
         read_succeeded=False
+        read_calls=set()
+        answer_after_read=False
         recover_read_used=False
         recover_edit_used=False
-        required_tool=None
+        required_tool=html_edit.READ_TOOL if html_edit.explicit_read_request(original_request) else None
         current,current_id=source,version
         parent=repair.get('base_version',version) if repair else version
         baseline=source
@@ -621,7 +657,7 @@ class Handler(SimpleHTTPRequestHandler):
             while True:
                 round_number+=1
                 round_tools=[required_tool] if required_tool is not None else tools
-                round_choice='required' if required_tool is not None else 'auto'
+                round_choice='required' if required_tool is not None else 'none' if answer_after_read else 'auto'
                 required_tool=None
                 while True:
                     messages=base+context_memory.flatten(exchanges)
@@ -635,11 +671,9 @@ class Handler(SimpleHTTPRequestHandler):
                         messages[len(base)-1]=latest
                     input_tokens=counter.count(messages,round_tools)
                     if input_tokens<=context-64:break
-                    first=next((i for i in range(1,len(base)-1) if base[i]['role']=='user'),None)
-                    if first is not None:
-                        next_user=next(i for i in range(first+1,len(base)) if base[i]['role']=='user')
-                        del base[first:next_user]
-                    elif len(exchanges)>1:
+                    if counter.conversation is None and context_memory.drop_oldest_turn(base):
+                        continue
+                    if len(exchanges)>1:
                         exchanges.pop(0)
                         compacted=True
                     else:
@@ -677,6 +711,12 @@ class Handler(SimpleHTTPRequestHandler):
                     function=call['function']
                     try:
                         args=json.loads(function['arguments'])
+                        if read_only:
+                            call_key=(function['name'],json.dumps(args,sort_keys=True))
+                            if call_key in read_calls:
+                                answer_after_read=True
+                                raise ValueError('This lookup already ran. Answer from the previous tool result.')
+                            read_calls.add(call_key)
                         if not isinstance(args,dict) or args.get('version')!=current_id:
                             raise ValueError('Use the currently available HTML version: '+current_id)
                         tool_chars=min(8000,max(64,context//max(3,2*len(calls))))
@@ -691,6 +731,7 @@ class Handler(SimpleHTTPRequestHandler):
                             read_succeeded=True
                             send({'code_read':{key:result[key] for key in ('version','start_line','start_column','text')}})
                         elif function['name']==html_edit.EDIT_NAME:
+                            if read_only:raise ValueError('This request only authorizes reading the HTML.')
                             if set(args)!={'version','edits'}:raise ValueError('Provide version and edits.')
                             changed=html_edit.apply_edits(current,{'edits':args['edits']})
                             changed=changed.replace('\r\n','\n').replace('\r','\n')
@@ -704,9 +745,11 @@ class Handler(SimpleHTTPRequestHandler):
                                         **html_edit.diagnostic_context(changed,error.diagnostics)}
                             else:
                                 chunk={'choices':[{'delta':{'content':html_edit.markdown_block(changed)}}],'html_result':True}
-                                output=event_bytes(chunk,commit=False)
+                                event_bytes(chunk,commit=False)
                                 new_id=html_edit.block_id(archive['seq'],html_edit.code_revision(owner),
                                                           chunk['timeline'][-1]['start'],0)
+                                chunk['html_edit_version']=new_id
+                                output=('data: '+json.dumps(chunk,ensure_ascii=False)+'\n\n').encode()
                                 changes=html_edit.change_details(baseline,changed)
                                 self.wfile.write(output)
                                 self.wfile.flush()
@@ -745,7 +788,7 @@ class Handler(SimpleHTTPRequestHandler):
         argument_size=0
         finish=None
         done=False
-        with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',request,timeout=300) as response:
+        with self.model_round(request,300) as response:
             for line in read_model_stream(response):
                 if not line.startswith(b'data:'):continue
                 raw=line[5:].strip()
@@ -805,7 +848,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.wfile.write(('data: '+json.dumps(chunk,ensure_ascii=False)+'\n\n').encode())
             self.wfile.flush()
         messages=[dict(m) for m in payload['messages']]
-        counter=context_memory.Engine(engine.connection(),payload.get('chat_template_kwargs'))
+        counter=self.context_counter(payload.get('chat_template_kwargs'))
         vision=counter.has_vision()
         base=messages[:]
         rounds=[]
@@ -814,7 +857,7 @@ class Handler(SimpleHTTPRequestHandler):
         last_boundary=0
         pending_views={}
         chat,seq=archive['chat'],archive['seq']
-        tools=chat_tools.TOOLS
+        tools=chat_tools.SHELL_TOOLS
         budget=current_config['context']-min(512,max(128,current_config['context']//4))
         try:
             while True:
@@ -822,7 +865,7 @@ class Handler(SimpleHTTPRequestHandler):
                 # Retain the current user message and complete recent tool
                 # exchanges; trim older context when it no longer fits.
                 while counter.count(base+[m for group in rounds for m in group],tools)>budget:
-                    if len(base)>2:base=base[:1]+base[2:]
+                    if counter.conversation is None and context_memory.drop_oldest_turn(base):continue
                     elif len(rounds)>1:rounds.pop(0)
                     elif rounds and any(m['role']=='tool' and isinstance(m['content'],list) for m in rounds[-1]):
                         # Do not abort the whole request if a visual result cannot fit.
@@ -832,7 +875,6 @@ class Handler(SimpleHTTPRequestHandler):
                                 m['content']=json.dumps({'status':'error','error':'Image preview does not fit the remaining model context. Increase Context length or inspect fewer images.'})
                                 break
                     else:raise ValueError('Shell conversation exceeded model context. Continue in a new message.')
-                    while len(base)>2 and base[1]['role']!='user':base.pop(1)
                 plan={**payload,'messages':base+[m for group in rounds for m in group],
                       'tools':tools,'tool_choice':'auto','stream':True}
                 # Finish visual steps only after deciding what fits the next inference.
@@ -854,7 +896,7 @@ class Handler(SimpleHTTPRequestHandler):
                 saw_done=False
                 text=''
                 thought=''
-                with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',plan,timeout=300) as response:
+                with self.model_round(plan,300) as response:
                     for line in read_model_stream(response):
                         session.check()
                         if not line.startswith(b'data:'):continue
@@ -1062,7 +1104,7 @@ class Handler(SimpleHTTPRequestHandler):
             plan=dict(payload)
             messages=[dict(x) for x in payload['messages']]
             if catalog is None:catalog=image_generation.reference_catalog(archive['chat'],archive['seq'])
-            plan.update(messages=messages,tools=chat_tools.TOOLS,tool_choice='auto',stream=True)
+            plan.update(messages=messages,tools=[image_generation.TOOL],tool_choice='auto',stream=True)
             # The normal chat completion decides whether to call the tool.
             # Preserve the user's thinking and sampling settings; relay text
             # and reasoning as they arrive, and collect native tool deltas.
@@ -1072,7 +1114,7 @@ class Handler(SimpleHTTPRequestHandler):
             visible_text=''
             thought=''
             stats=token_stats.TokenStats.for_engine(engine.connection())
-            with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',plan,timeout=300) as response:
+            with self.model_round(plan,300) as response:
                 for line in read_model_stream(response):
                     if not line.startswith(b'data:'):continue
                     raw=line[5:].strip()
@@ -1131,6 +1173,7 @@ class Handler(SimpleHTTPRequestHandler):
                     if inspect:
                         status('Inspecting generated image…')
                         try:
+                            counter=self.context_counter(payload.get('chat_template_kwargs'))
                             assistant={'role':'assistant','content':visible_text,'tool_calls':[{
                                 'id':fn['id'] or uuid.uuid4().hex[:12],'type':'function','function':{
                                     'name':fn['name'],'arguments':fn['arguments']}}]}
@@ -1168,18 +1211,17 @@ class Handler(SimpleHTTPRequestHandler):
                 'content':image_generation.inspection_content(png)}
         base=messages[:]
         completion=[assistant,result]
-        while len(base)>2 and counter.count(base+completion,[tool])>context-128:
+        while counter.count(base+completion,[tool])>context-128:
             # Drop an entire older turn, keeping the system instructions and
             # the user's current request alongside the new visual result.
-            next_user=next(i for i in range(2,len(base)) if base[i]['role']=='user')
-            del base[1:next_user]
+            if not context_memory.drop_oldest_turn(base):break
         limit=payload.get('max_tokens',-1)
         limit=min(limit,512) if isinstance(limit,int) and limit>0 else 512
         data=dict(payload,messages=base+completion,tools=[tool],tool_choice='none',
                   stream=True,max_tokens=limit,timings_per_token=True)
         stats.next_round()
         finish=None
-        with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',data,timeout=90) as response:
+        with self.model_round(data,90) as response:
             for line in read_model_stream(response):
                 if not line.startswith(b'data:'):continue
                 raw=line[5:].strip()

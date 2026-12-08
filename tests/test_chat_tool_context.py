@@ -17,6 +17,7 @@ class ChatToolContextTests(unittest.TestCase):
         self.enterContext(patch.object(chat_history, 'DB', Path(archive) / 'archive.sqlite3'))
         chat_history.init()
         self.enterContext(patch.object(server, 'active_requests', 1))
+        self.enterContext(patch.object(server.chat_tools, '_active_modes', {}))
         self.enterContext(patch.object(server, 'image_busy', False))
         self.enterContext(patch.object(server.voice_capture, 'session', None))
         self.enterContext(patch.object(context_memory.Engine, 'properties', create=True, return_value={}))
@@ -62,27 +63,43 @@ class ChatToolContextTests(unittest.TestCase):
         completion.assert_called_once()
         return json.loads(completion.call_args.args[0].data), handler.wfile.getvalue().decode()
 
-    def test_toggling_modes_preserves_prior_turns_when_no_tool_runs(self):
-        previous = None
-        for seq, permissions in enumerate(({}, {'allow_image':True}, {'allow_shell':True}, {}), 1):
+    def test_toggling_modes_keeps_tool_definitions_out_of_ordinary_messages(self):
+        modes=({}, {'allow_image':True}, {'allow_image':True}, {'allow_shell':True}, {}, {})
+        notices={4:'@image foi desativada.', 5:'@shell foi desativada.'}
+        for seq, permissions in enumerate(modes, 1):
             request, wire = self.turn(seq, **permissions)
             self.assertIn(f'Answer {seq}', wire)
-            self.assertEqual(request.get('tool_choice'), 'auto')
             self.assertTrue(request['cache_prompt'])
-            self.assertIn('generate_image', [tool['function']['name'] for tool in request['tools']])
-            if previous:
-                self.assertEqual(request['tools'], previous['tools'])
-                self.assertEqual(request['messages'][:-2], previous['messages'])
-            previous = request
-        approvals = [message['content'].splitlines()[2] for message in request['messages'] if message['role']=='user']
-        self.assertIn('no tools', approvals[0])
-        self.assertIn('image generation only', approvals[1])
-        self.assertIn('shell only', approvals[2])
-        self.assertIn('no tools', approvals[3])
+            names = {tool['function']['name'] for tool in request.get('tools', [])}
+            if permissions.get('allow_image'):
+                self.assertEqual(names, {'generate_image'})
+            elif permissions.get('allow_shell'):
+                self.assertIn('run_shell', names)
+                self.assertNotIn('generate_image', names)
+            else:
+                self.assertNotIn('tools', request)
+                self.assertNotIn('tool_choice', request)
+                text=f'Question {seq}'
+                if seq in notices:text+='\n\n'+notices[seq]
+                self.assertEqual(request['messages'][-1], {'role':'user', 'content':text})
+            for notice in notices.values():
+                self.assertEqual(json.dumps(request['messages']).count(notice), int(notices.get(seq)==notice))
+            for previous in range(1, seq):
+                self.assertIn({'role':'user', 'content':f'Question {previous}'}, request['messages'])
+            self.assertNotIn('Their presence does not grant permission', json.dumps(request['messages']))
         self.image_available.assert_not_called()
         self.stop_engine.assert_not_called()
         self.start_engine.assert_not_called()
         self.generate.assert_not_called()
+
+    def test_pencil_deactivation_is_sent_once(self):
+        with patch.object(chat_history,'html_edit_job',return_value=('<!doctype html><html></html>',None,'1:legacy:0:0')):
+            self.turn(1)
+        request,_=self.turn(2)
+        self.assertEqual(request['messages'][-1]['content'],'Question 2\n\nO lápis foi desativado.')
+        request,_=self.turn(3)
+        self.assertEqual(request['messages'][-1]['content'],'Question 3')
+        self.assertNotIn('foi desativado',json.dumps(request['messages']))
 
     def test_other_turns_cannot_execute_a_tool_after_it_was_authorized(self):
         self.turn(1, allow_image=True)

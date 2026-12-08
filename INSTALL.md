@@ -33,6 +33,21 @@ Close Quantru and its server, then use `./install.sh --update` from the source
 checkout to refresh the app code without downloading models again or replacing
 personal settings and history.
 
+### Incremental chat
+
+The continuation engine lets Quantru send new messages without retransmitting
+the chat prefix. Build it for the matching official llama.cpp release with
+a C++ compiler, CMake, Ninja, Git and OpenSSL development headers.
+
+```bash
+backend="${XDG_DATA_HOME:-$HOME/.local/share}/quantru/app/backend"
+bash native/build-llama-continuation.sh "$backend/current" "$backend/continuation"
+```
+
+The patch supports releases `b13056` and `b13072`. When a continuation engine
+is installed, background updates wait for a matching build before switching
+releases. Other installations use the standard llama.cpp request flow.
+
 Open Quantru from your desktop's application menu. The app does not load
 models until used. Ports 8765 and 8766 must be free; stop another Quantru
 instance before testing with a second Linux user on the same machine.
