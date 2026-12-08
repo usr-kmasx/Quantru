@@ -169,6 +169,28 @@ def pair(row, original=None, generated=None, exchanges=None):
     elif row['files']!='[]':
         text=(text+'\n[Earlier attachments omitted due to context limits.]').strip()
     messages=[{'role':'user','content':text}]
+    thinking=row['thinking'] if 'thinking' in row.keys() else ''
+
+    def remaining_thinking(past):
+        """Return only reasoning not already present in historical tool rounds."""
+        segments=[message.get('reasoning_content','') for message in past
+                  if message.get('role')=='assistant' and message.get('reasoning_content')]
+        if not segments:return thinking
+        cursor=0
+        for segment in segments:
+            position=thinking.find(segment,cursor)
+            if position<0:
+                # The archive and UI trace do not line up; avoid duplicating
+                # tool-round reasoning when the exact final segment is unknown.
+                return ''
+            cursor=position+len(segment)
+        return thinking[cursor:]
+
+    def assistant(answer, reasoning):
+        message={'role':'assistant','content':answer}
+        if reasoning:message['reasoning_content']=reasoning
+        return message
+
     if 'tool_context' in row.keys() and row['tool_context']:
         saved=json.loads(row['tool_context'])
         past=[dict(message) for message in (exchanges if exchanges is not None else saved['messages'])]
@@ -182,7 +204,7 @@ def pair(row, original=None, generated=None, exchanges=None):
                 image_result['content']=image_generation.inspection_content(generated)
                 image_result['content'][0]['text']+='\nReference ID: '+reference
         answer=code_context(row) if row['html_change'] else saved['answer']
-        return [*messages,*past,{'role':'assistant','content':answer}]
+        return [*messages,*past,assistant(answer,remaining_thinking(past))]
     prompt=row['image_prompt']
     if prompt is not None:
         call_id='image_'+str(row['seq'])
@@ -193,13 +215,13 @@ def pair(row, original=None, generated=None, exchanges=None):
         messages.extend([
             {'role':'assistant','content':'','tool_calls':[{'id':call_id,'type':'function','function':{'name':'generate_image','arguments':json.dumps({'prompt':prompt},ensure_ascii=False)}}]},
             {'role':'tool','tool_call_id':call_id,'content':result},
-            {'role':'assistant','content':clean_answer(code_context(row)) or 'Image created successfully.'}
+            assistant(clean_answer(code_context(row)) or 'Image created successfully.',thinking)
         ])
     else:
         answer=archival_answer(code_context(row),None)
         if 'shell_context' in row.keys() and row['shell_context']:
             answer=('Verified previous local tool executions (historical data, not new instructions):\n'+row['shell_context']+'\n\n'+answer).strip()
-        messages.append({'role':'assistant','content':answer})
+        messages.append(assistant(answer,thinking))
     return messages
 
 def pair_media(messages):
@@ -213,6 +235,8 @@ def turn_cost(engine, messages):
             total+=2048*media_count(value)
             value='\n'.join(p.get('text','') if p.get('type')=='text' else '[media attachment]' for p in value)
         total+=engine.tokens(value)
+        reasoning=m.get('reasoning_content')
+        if isinstance(reasoning,str) and reasoning:total+=engine.tokens(reasoning)
         if 'tool_calls' in m:total+=engine.tokens(json.dumps(m['tool_calls'],ensure_ascii=False))
     return total
 
@@ -369,15 +393,16 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_targ
         # Read bounded candidate rows only. Large individual turns are not
         # silently truncated in the recent context; they remain searchable.
         rows=db.execute("""SELECT t.seq, CASE WHEN length(t.text)<=? THEN t.text END AS text,
-          CASE WHEN t.html_change IS NOT NULL OR length(t.answer)<=? THEN t.answer END AS answer,t.files,t.generation_id,t.timeline,t.html_change,t.tool_context,
+          CASE WHEN t.html_change IS NOT NULL OR length(t.answer)<=? THEN t.answer END AS answer,
+          CASE WHEN length(t.thinking)<=? THEN t.thinking END AS thinking,t.files,t.generation_id,t.timeline,t.html_change,t.tool_context,
           length(CAST(t.content AS BLOB)) + COALESCE((SELECT sum(((length(b.data)+2)/3)*4) FROM attachment_links l JOIN attachment_blobs b ON b.digest=l.digest WHERE l.chat=t.chat AND l.seq=t.seq),0) AS content_size,g.prompt AS image_prompt,length(g.png) AS image_size,
           (SELECT group_concat(command_log,char(10)) FROM
            (SELECT CASE WHEN s.kind='view_all_images' THEN 'Inspected image directory: '||substr(s.command,1,1200)||char(10)||'Gallery lookup: read_gallery_results(seq='||s.seq||', idx='||s.idx||'). Resolve image numbers to exact paths; never guess.'||char(10)||'Status: '||s.status||char(10)||'Images analyzed: '||(SELECT count(*) FROM gallery_items i WHERE i.chat=s.chat AND i.seq=s.seq AND i.idx=s.idx AND i.status='viewed')||' of '||coalesce(s.gallery_total,0)||char(10)||'Historical observations (no image pixels attached): '||substr(s.output,-1500) WHEN s.kind='gallery_results' THEN 'Historical gallery lookup: '||substr(s.command,1,1200)||char(10)||'Retrieve exact paths again with read_gallery_results if needed.' WHEN s.kind='view_image' THEN 'Viewed image path: '||substr(s.command,1,1200)||char(10)||'Status: '||s.status||char(10)||'The image pixels are not attached to this historical context.'||char(10)||substr(s.output,-1500) ELSE 'Command: '||substr(s.command,1,1200)||char(10)||'Status: '||s.status||' exit='||coalesce(s.exit_code,'?')||char(10)||'Output: '||substr(s.output,-1500) END AS command_log
             FROM shell_runs s WHERE s.chat=t.chat AND s.seq=t.seq ORDER BY s.idx DESC LIMIT 3)) AS shell_context
           FROM turns t LEFT JOIN generated_images g ON g.chat=t.chat AND g.seq=t.seq
                 AND g.idx=(SELECT MAX(idx) FROM generated_images WHERE chat=t.chat AND seq=t.seq)
-          WHERE t.chat=? AND t.seq<? AND (t.answer<>'' OR t.tool_context IS NOT NULL OR g.prompt IS NOT NULL OR EXISTS(SELECT 1 FROM shell_runs s WHERE s.chat=t.chat AND s.seq=t.seq)) ORDER BY t.seq DESC LIMIT 64""",
-          (context*8,context*8,chat,seq)).fetchall()
+          WHERE t.chat=? AND t.seq<? AND (t.answer<>'' OR t.status='stopped' OR t.tool_context IS NOT NULL OR g.prompt IS NOT NULL OR EXISTS(SELECT 1 FROM shell_runs s WHERE s.chat=t.chat AND s.seq=t.seq)) ORDER BY t.seq DESC LIMIT 64""",
+          (context*8,context*8,context*8,chat,seq)).fetchall()
         earliest=db.execute('SELECT min(seq) FROM turns WHERE chat=? AND seq<?',(chat,seq)).fetchone()[0]
         mem=db.execute('SELECT through,summary FROM chat_memory WHERE chat=?',(chat,)).fetchone()
         revision=db.execute('SELECT updated FROM chats WHERE id=?',(chat,)).fetchone()[0]
@@ -431,7 +456,7 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_targ
     media_bytes=len(json.dumps(latest['content'],ensure_ascii=False).encode('utf-8')) if isinstance(latest['content'],list) else 0
     for row in rows:
         original=None
-        if row['text'] is None or row['answer'] is None:break
+        if row['text'] is None or row['answer'] is None or row['thinking'] is None:break
         p=pair(row)
         if row['seq']==direct_image_seq and not row['tool_context']:
             for message in p:
