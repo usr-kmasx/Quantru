@@ -153,7 +153,6 @@ class Quantru(Adw.Application):
         background.parse('#242424')
         self.view.set_background_color(background)
         settings=self.view.get_settings()
-        settings.set_hardware_acceleration_policy(WebKit.HardwareAccelerationPolicy.NEVER)
         settings.set_default_font_family('Noto Sans')
         settings.set_sans_serif_font_family('Noto Sans')
         settings.set_monospace_font_family('DejaVu Sans Mono')
