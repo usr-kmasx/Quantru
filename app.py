@@ -117,7 +117,8 @@ class Quantru(Adw.Application):
             '.image-viewer .viewer-close {top:60px !important; z-index:1;} '
             '.image-viewer[open] {padding-top:44px !important;} '
             '.image-viewer > img {max-height:calc(100dvh - 108px) !important;} '
-            'main:has(.message) .composer-dock {align-self:stretch; width:auto !important; background-color:#242424 !important;} '
+            # Accelerated WebKit can leave black strips when an opaque sticky dock grows.
+            'main:has(.message) .composer-dock {align-self:stretch; width:auto !important; background-color:rgba(36,36,36,.99) !important;} '
             '* {scrollbar-color: auto !important; scrollbar-width: auto !important;} '
             '*::-webkit-scrollbar {width: 5px; height: 5px;} '
             '*::-webkit-scrollbar-track {background: transparent;} '
