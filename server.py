@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from contextlib import contextmanager
+from dataclasses import replace
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import hashlib, os, http.client
@@ -403,27 +404,25 @@ class Handler(SimpleHTTPRequestHandler):
     def model_round(self,payload,timeout):
         conversation=self.model_conversation()
         first_round=getattr(self,'tool_mode_pending',False)
-        notice=chat_tools.deactivation_notice(self.live_chat,self.tool_mode) if first_round else None
-        active=getattr(self,'tool_instructions',None) if payload.get('tools') else None
-        instructions=chat_tools.request_instructions(active,notice)
+        prompt=getattr(self,'tool_prompt',None)
         if conversation is not None:
-            request=conversation.open('/v1/chat/completions',payload,timeout=timeout,tool_instructions=instructions,
+            request=conversation.open('/v1/chat/completions',payload,timeout=timeout,tool_prompt=prompt,
                                        turn=getattr(self,'conversation_turn',None))
         else:
+            instructions=prompt.legacy(bool(payload.get('tools'))) if prompt else None
             if instructions:
                 payload={**payload,'messages':chat_tools.add_turn_instructions(payload['messages'],instructions)}
             request=llama_client.endpoint(engine.connection()).open('/v1/chat/completions',payload,timeout=timeout)
         with request as response:
             if first_round:
-                chat_tools.record_delivered_mode(self.live_chat,self.tool_mode)
+                chat_tools.record_delivered_mode(self.live_chat,prompt.mode)
                 self.tool_mode_pending=False
-                self.tool_notice=None
+                self.tool_prompt=replace(prompt,notice=None)
             yield response
 
     def context_counter(self,kwargs):
         return context_memory.Engine(engine.connection(),kwargs,conversation=self.model_conversation(),
-                                     tool_instructions=getattr(self,'tool_instructions',None),
-                                     tool_notice=getattr(self,'tool_notice',None))
+                                     tool_prompt=getattr(self,'tool_prompt',None))
 
     def proxy_chat(self, current_config):
         shell_id=None
@@ -494,34 +493,37 @@ class Handler(SimpleHTTPRequestHandler):
                     diagnostics.extend(chat_history.html_runtime_errors(live_chat,html_version))
                     if diagnostics:
                         html_target.update(html_edit.diagnostic_context(html_source,diagnostics))
-            tool_context=None
+            activation=details=temporary=None
             tools=None
             catalog=None
             read_only=False
             if archive is not None:
-                self.tool_mode=None
+                mode=None
                 if html_target is not None:
-                    self.tool_mode='pencil'
+                    mode='pencil'
                     original_request=html_repair['request'] if html_repair else chat_history.user_text(live_chat,archive['seq'])
                     read_only=(html_repair is None and html_edit.explicit_read_request(original_request)
                                and not html_edit.explicit_edit_request(original_request))
                     tools=[html_edit.SEARCH_TOOL,html_edit.READ_TOOL] if read_only else html_edit.TOOLS
-                    instruction=html_edit.READ_INSTRUCTION if read_only else html_edit.INSTRUCTION
-                    tool_context=('Selected HTML version for this turn: '+json.dumps(html_target,ensure_ascii=False)
-                                  +'\n\n'+instruction)
+                    activation=html_edit.INSTRUCTION
+                    temporary=html_edit.READ_INSTRUCTION if read_only else None
+                    details='Selected HTML version: '+json.dumps(html_target,ensure_ascii=False)
                 elif allow_shell or allow_image:
-                    self.tool_mode='shell' if allow_shell else 'image'
+                    mode='shell' if allow_shell else 'image'
                     if not context_memory.Engine(engine.connection()).supports_tools():
                         raise ValueError('The loaded chat template does not support native tool calls.')
-                    if allow_image:catalog=image_generation.reference_catalog(archive['chat'],archive['seq'])
+                    if allow_image:
+                        catalog=image_generation.reference_catalog(archive['chat'],archive['seq'])
+                        details=image_generation.reference_instruction(catalog,archive['seq'])
                     tools=chat_tools.SHELL_TOOLS if allow_shell else [image_generation.TOOL]
-                    tool_context=chat_tools.turn_context(allow_shell,allow_image,catalog,archive['seq'])
-                self.tool_instructions=tool_context
+                    activation=chat_tools.turn_context(allow_shell,allow_image)
                 self.tool_mode_pending=live_chat is not None
-                self.tool_notice=chat_tools.deactivation_notice(live_chat,self.tool_mode) if live_chat else None
+                notice=chat_tools.deactivation_notice(live_chat,mode) if live_chat else None
+                self.tool_prompt=chat_tools.ToolPrompt(mode,activation,details,notice,temporary,
+                                                       html_edit.TOOLS if mode=='pencil' else tools)
                 payload['messages']=context_memory.build(archive['chat'],archive['seq'],current_config,engine.connection(),kwargs,
-                    allow_image_reference=allow_image,html_target=html_target,tool_context=tool_context,tools=tools,
-                    conversation=self.model_conversation(),tool_notice=self.tool_notice)
+                    allow_image_reference=allow_image,html_target=html_target,tools=tools,
+                    conversation=self.model_conversation(),tool_prompt=self.tool_prompt)
                 self.conversation_turn=(archive['seq'],owner,payload['messages'])
             if payload.get('stream'):payload['timings_per_token']=True
             if html_source is not None:

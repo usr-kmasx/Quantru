@@ -16,8 +16,7 @@ ROOT=pathlib.Path(__file__).resolve().parent
 CLI=ROOT/'stable-diffusion.cpp'/'sd-cli'
 TAG=re.compile(r'(?<!\w)@\s*image\b',re.I)
 TOOL={'type':'function','function':{'name':'generate_image','description':'Generate or edit an image. For edits or image references, select reference_ids from the available image list. Image settings control size and sampling.','parameters':{'type':'object','properties':{'prompt':{'type':'string','description':'Faithful English visual description or editing instruction.'},'reference_ids':{'type':'array','items':{'type':'string'},'description':'IDs of actual images to edit or use as reference; omit or use [] for a new image without references.'}},'required':['prompt'],'additionalProperties':False}}}
-# A stable state prefix, never written into conversation history.
-INSTRUCTION = """Image tool: ON.
+INSTRUCTION = """Image tool: ON. It stays active in this chat until disabled.
 When the user requests an image, call generate_image with a prompt faithfully based on the current user request.
 For edits, use the exact reference IDs from the available image list, and describe the requested changes while preserving unmentioned details. Do not invent reference IDs. For a fresh unrelated generation omit reference_ids. A text-only chat model can pass reference images without claiming to see them. Only native tool calls generate images. For another image, make another native call. Do not imitate tool results or claim success without a confirmed result. Image settings control resolution and sampling. For other requests, respond normally."""
 lock=threading.Lock()

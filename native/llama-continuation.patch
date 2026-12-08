@@ -13,32 +13,114 @@
      const common_peg_arena & parser()   const { return parser_params.parser; }
 --- a/tools/server/server-common.cpp
 +++ b/tools/server/server-common.cpp
-@@ -1762,6 +1762,36 @@
+@@ -1568,6 +1568,64 @@
+ }
+
+ // used by /chat/completions endpoint
++// Show a call in the selected template's syntax only when the same native
++// parser recognizes it. This probe uses placeholders, never user data.
++static std::string quantru_tool_call_example(const common_chat_templates * tmpls,
++                                             const llama_vocab * vocab,
++                                             const common_chat_templates_inputs & inputs) {
++    constexpr auto function = "FUNCTION_NAME";
++    constexpr auto arguments = R"({"PARAMETER_NAME":"PARAMETER_VALUE"})";
++    constexpr auto schema = R"({"type":"object","properties":{"PARAMETER_NAME":{"type":"string"}},"required":["PARAMETER_NAME"]})";
++    constexpr auto marker = "QUANTRU_EXAMPLE_ASSISTANT_CONTENT";
++
++    common_chat_msg user;
++    user.role = "user";
++    user.content = "Show how to call a function.";
++    common_chat_msg assistant;
++    assistant.role = "assistant";
++    assistant.content = marker;
++
++    common_chat_templates_inputs probe;
++    probe.chat_template_kwargs = inputs.chat_template_kwargs;
++    probe.enable_thinking = false;
++    probe.reasoning_format = inputs.reasoning_format;
++    probe.messages = {user};
++    probe.tools = {{function, "Format example", schema, false}};
++
++    try {
++        common_chat_session parser(tmpls, vocab, probe);
++        probe.add_generation_prompt = false;
++        probe.messages.push_back(assistant);
++        const std::string plain = common_chat_templates_apply(tmpls, probe).prompt.str();
++        const auto start = plain.find(marker);
++        if (start == std::string::npos) {
++            return {};
++        }
++
++        auto & reply = probe.messages.back();
++        reply.content.clear();
++        reply.tool_calls.push_back({function, arguments, "call_000000001"});
++        const std::string rendered = common_chat_templates_apply(tmpls, probe).prompt.str();
++        const std::string suffix = plain.substr(start + std::string_view(marker).size());
++        if (rendered.size() <= start + suffix.size() || rendered.compare(0, start, plain, 0, start) != 0 ||
++            rendered.compare(rendered.size() - suffix.size(), suffix.size(), suffix) != 0) {
++            return {};
++        }
++
++        const std::string example = rendered.substr(start, rendered.size() - start - suffix.size());
++        if (example.size() > 640 || example.find(function) == std::string::npos) {
++            return {};
++        }
++        const auto & parsed = parser.finish(vocab ? common_chat_input_tokenize(vocab, example) : common_chat_input(example));
++        if (parsed.tool_calls.size() == 1 && parsed.tool_calls[0].name == function) {
++            return example;
++        }
++    } catch (const std::exception &) {
++        // Some custom templates cannot render this synthetic conversation.
++    }
++    return {};
++}
++
+ json oaicompat_chat_params_parse(
+     const llama_vocab * vocab,
+     json & body, /* openai api json semantics */
+@@ -1762,6 +1820,53 @@
      session_params.echo = json_value(body, "echo", false);
      session_params.media_marker = media_marker;
      out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 +    const bool scoped_tools = has_tools && json_value(body, "quantru_scoped_tools", false);
-+    const auto scoped = json_value(body, "quantru_tool_instructions", std::string());
-+    if (scoped_tools || !scoped.empty()) {
-+        // Render temporary instructions with the current user input. The
-+        // original session retains the native tool parser and grammar.
-+        auto latest = std::find_if(inputs.messages.rbegin(), inputs.messages.rend(),
-+                                   [](const common_chat_msg & message) { return message.role == "user"; });
-+        if (latest == inputs.messages.rend()) {
-+            throw std::invalid_argument("Tools require a current user message.");
++    const bool announce = scoped_tools && json_value(body, "quantru_announce_tools",
++                                                  !body.contains("quantru_continuation"));
++    const auto persistent = json_value(body, "quantru_persistent_instructions", std::string());
++    const auto temporary = json_value(body, "quantru_tool_instructions", std::string());
++    if (scoped_tools || !persistent.empty() || !temporary.empty()) {
++        // The original session supplies the native parser. The prompt uses
++        // scoped instructions on the current user turn and keeps earlier ones.
++        std::string saved;
++        if (announce) {
++            const auto catalogue = json_value(body, "quantru_activation_tools", tools);
++            saved = "\n\nAvailable tools while this mode is active (JSON schema): " + catalogue.dump();
++            saved += "\nCall a tool only when the user's request needs that action. Answer ordinary questions directly."
++                     "\nWhen calling a tool, emit a native tool call with the listed name and arguments, then wait for its result."
++                     "\nDo not write the call as Markdown, a code block, or example JSON in your reply.";
++            const auto example = quantru_tool_call_example(opt.tmpls.get(), vocab, inputs);
++            if (!example.empty()) {
++                saved += "\nTool call syntax (replace the uppercase placeholders with the actual name and arguments):\n" + example;
++            }
 +        }
-+        std::string instructions;
-+        if (scoped_tools) {
-+            instructions = "\n\nCallable tools for this request (JSON schema): " + tools.dump();
-+            instructions += "\nWhen useful, call a listed function using the model's tool call format.";
++        if (!persistent.empty()) {
++            saved += "\n\n" + persistent;
 +        }
-+        if (!scoped.empty()) {
-+            instructions += "\n\n" + scoped;
-+        }
-+        if (latest->content_parts.empty()) {
-+            latest->content += instructions;
-+        } else {
-+            latest->content_parts.push_back({"text", instructions, ""});
++        const std::string instructions = temporary.empty() ? saved : saved + "\n\n" + temporary;
++        if (!instructions.empty()) {
++            auto latest = std::find_if(inputs.messages.rbegin(), inputs.messages.rend(),
++                                       [](const common_chat_msg & message) { return message.role == "user"; });
++            if (latest == inputs.messages.rend()) {
++                throw std::invalid_argument("Tool instructions require a current user message.");
++            }
++            if (!saved.empty() && body.contains("quantru_continuation")) {
++                const size_t index = inputs.messages.size() - 1 - std::distance(inputs.messages.rbegin(), latest);
++                body["quantru_saved_prompt"] = {{"index", index}, {"text", saved}};
++            }
++            if (latest->content_parts.empty()) {
++                latest->content += instructions;
++            } else {
++                latest->content_parts.push_back({"text", instructions, ""});
++            }
 +        }
 +        if (scoped_tools) {
 +            inputs.tools.clear();
@@ -52,7 +134,7 @@
 
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -5293,6 +5293,71 @@
+@@ -5296,6 +5296,71 @@
  // server_routes
  //
 
@@ -124,18 +206,19 @@
  std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
              const server_http_req & req,
              server_task_type type,
-@@ -5692,6 +5757,7 @@
+@@ -5695,6 +5760,7 @@
          { "is_sleeping",                 is_sleeping },
          { "cors_proxy_enabled",          params.ui_mcp_proxy },
          { "ui_agent",                    params.ui_agent },
-+        { "quantru_continuation",         1 },
++        { "quantru_continuation",         2 },
      };
 
      if (!params.server_connect_code.empty()) {
-@@ -6016,6 +6082,12 @@
+@@ -6019,6 +6085,13 @@
          auto res = create_response();
          std::vector<raw_buffer> files;
          json body = json::parse(req.body);
++        body.erase("quantru_saved_prompt");
 +        expand_quantru_messages(body);
 +        const bool incremental = body.contains("quantru_continuation");
 +        json original;
@@ -145,17 +228,28 @@
          common_chat_session session;
          json body_parsed = oaicompat_chat_params_parse(
              ctx_server.vocab,
-@@ -6023,6 +6095,9 @@
+@@ -6026,6 +6099,20 @@
              meta->chat_params,
              files,
              session);
 +        if (incremental) {
++            if (body.contains("quantru_saved_prompt")) {
++                const auto & note = body.at("quantru_saved_prompt");
++                auto & message = original.at(note.at("index").get<size_t>());
++                auto & content = message.at("content");
++                const auto text = note.at("text").get<std::string>();
++                if (content.is_array()) {
++                    content.push_back({{"type", "text"}, {"text", text}});
++                } else {
++                    content = json_value(message, "content", std::string()) + text;
++                }
++            }
 +            remember_quantru_messages(body.at("quantru_continuation"), std::move(original));
 +        }
          return handle_completions_impl(
              req,
              SERVER_TASK_TYPE_COMPLETION,
-@@ -7242,6 +7317,7 @@
+@@ -7245,6 +7332,7 @@
      switch (res_type) {
          case TASK_RESPONSE_TYPE_OAI_CHAT:
              {

@@ -45,12 +45,11 @@ def init(db):
         db.execute('INSERT INTO memory_schema VALUES(3)')
 
 class Engine:
-    def __init__(self, port, kwargs=None, *, conversation=None, tool_instructions=None, tool_notice=None):
+    def __init__(self, port, kwargs=None, *, conversation=None, tool_prompt=None):
         self.server=llama_client.endpoint(port)
         self.kwargs=kwargs or {}
         self.conversation=conversation
-        self.tool_instructions=tool_instructions
-        self.tool_notice=tool_notice
+        self.tool_prompt=tool_prompt
     def post(self,path,data,timeout=20):
         with self.server.open(path,data,timeout=timeout) as r:
             return json.load(r)
@@ -71,12 +70,11 @@ class Engine:
     def tokens(self,text):
         return len(self.post('/tokenize',{'content':text,'add_special':False,'parse_special':True})['tokens'])
     def count(self,messages,tools=None):
-        instructions=chat_tools.request_instructions(self.tool_instructions if tools else None,self.tool_notice)
         if self.conversation is not None:
             payload={'messages':messages}
             if self.kwargs:payload['chat_template_kwargs']=self.kwargs
             if tools:payload['tools']=tools
-            return self.conversation.count(payload,instructions)+16
+            return self.conversation.count(payload,self.tool_prompt)+16
         # Media embeddings are not counted by /tokenize. Reserve separately.
         projected=[]; media=0
         for m in messages:
@@ -93,6 +91,7 @@ class Engine:
         payload={'messages':projected}
         if self.kwargs:payload['chat_template_kwargs']=self.kwargs
         if tools:payload['tools']=tools
+        instructions=self.tool_prompt.legacy(bool(tools)) if self.tool_prompt else None
         if instructions:payload['messages']=chat_tools.add_turn_instructions(projected,instructions)
         prompt=self.post('/apply-template',payload)['prompt']
         return self.tokens(prompt)+media+16
@@ -299,10 +298,10 @@ def filter_audio(value,audio,current=False):
     result.append({'type':'text','text':'[Audio attachment retained in history but not supported by this chat model.]'})
     return result
 
-def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_target=None,tool_context=None,tools=None,conversation=None,tool_notice=None):
+def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_target=None,tools=None,conversation=None,tool_prompt=None):
     chat=archive.ident(chat);seq=archive.seqnum(seq)
     context=config['context']
-    engine=Engine(port,kwargs,conversation=conversation,tool_instructions=tool_context,tool_notice=tool_notice)
+    engine=Engine(port,kwargs,conversation=conversation,tool_prompt=tool_prompt)
     modalities=engine.modalities()
     vision=modalities.get('vision') is True
     audio=modalities.get('audio')

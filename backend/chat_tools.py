@@ -1,4 +1,5 @@
 """Model-facing definitions for the tool selected in the chat."""
+from dataclasses import dataclass
 from threading import Lock
 
 from . import image_generation, shell_tool
@@ -31,21 +32,32 @@ def record_delivered_mode(chat, mode):
             _active_modes[chat] = mode
 
 
-def request_instructions(active, notice):
-    return '\n\n'.join(text for text in (notice, active) if text) or None
+def request_instructions(*parts):
+    return '\n\n'.join(text for text in parts if text) or None
 
 
-def turn_context(allow_shell, allow_image, catalog=None, seq=None):
+@dataclass(frozen=True)
+class ToolPrompt:
+    mode: str | None = None
+    activation: str | None = None
+    details: str | None = None
+    notice: str | None = None
+    temporary: str | None = None
+    catalog: list[dict] | None = None
+
+    def legacy(self, has_tools):
+        active = (self.activation, self.details, self.temporary) if has_tools else ()
+        return request_instructions(self.notice, *active)
+
+
+def turn_context(allow_shell, allow_image):
     if allow_shell:
         return '\n'.join((
             shell_tool.INSTRUCTION, shell_tool.GALLERY_RESULTS_INSTRUCTION,
             'If the model supports images, '+shell_tool.VIEW_INSTRUCTION,
         ))
     if allow_image:
-        return '\n'.join((
-            image_generation.INSTRUCTION,
-            image_generation.reference_instruction(catalog or {},seq),
-        ))
+        return image_generation.INSTRUCTION
 
 
 def append_context(content, text):

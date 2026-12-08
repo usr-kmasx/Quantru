@@ -47,6 +47,8 @@ bash native/build-llama-continuation.sh "$backend/current" "$backend/continuatio
 The patch supports releases `b13056` and `b13072`. When a continuation engine
 is installed, background updates wait for a matching build before switching
 releases. Other installations use the standard llama.cpp request flow.
+For an existing build of the same release, quit Quantru and run the command
+with `--replace` before the backend directory.
 
 Open Quantru from your desktop's application menu. The app does not load
 models until used. Ports 8765 and 8766 must be free; stop another Quantru

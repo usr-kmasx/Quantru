@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+replace=0
+if [[ ${1:-} == --replace ]]; then replace=1; shift; fi
 if [[ $# != 2 ]]; then
-    echo "Usage: bash $0 <official llama.cpp backend directory> <continuation parent directory>" >&2
+    echo "Usage: bash $0 [--replace] <official llama.cpp backend directory> <continuation parent directory>" >&2
     exit 2
 fi
 
@@ -17,6 +19,11 @@ esac
 if [[ ! -f "$stock/libggml-vulkan.so" ]]; then
     echo "Pass the official Vulkan backend directory for llama.cpp $tag." >&2
     exit 2
+fi
+target="$parent/$tag"
+if [[ -e "$target" && "$replace" == 0 ]]; then
+    echo "The continuation engine already exists at $target. Close Quantru and use --replace to update it." >&2
+    exit 1
 fi
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -36,14 +43,24 @@ git -C "$source" apply "$root/llama-continuation.patch"
 "${CMAKE:-cmake}" --build "$work/build" --target llama-server --parallel "${QUANTRU_BUILD_JOBS:-6}"
 
 mkdir -p "$parent"
-if [[ -e "$parent/$tag" ]]; then
-    echo "The continuation engine already exists at $parent/$tag." >&2
-    exit 1
-fi
 bundle=$(mktemp -d "$parent/.llama-continuation.XXXXXX")
 trap 'rm -rf -- "$work" "$bundle"' EXIT
 cp -a "$work/build/bin/llama-server" "$work/build/bin/"*.so* "$source/LICENSE" "$bundle/"
 cp -L "$stock/libggml-vulkan.so" "$bundle/"
 LD_LIBRARY_PATH="$bundle" "$bundle/llama-server" --list-devices
-mv -T -- "$bundle" "$parent/$tag"
-echo "Quantru continuation engine available at $parent/$tag"
+if [[ -e "$target" && "$replace" == 1 ]]; then
+    if curl --fail --silent --max-time 2 http://127.0.0.1:8765/__version >/dev/null; then
+        echo 'Close Quantru before replacing its continuation engine.' >&2
+        exit 1
+    fi
+    backup=$(mktemp -d "$parent/.llama-continuation-previous.XXXXXX")
+    mv -T -- "$target" "$backup/$tag"
+    if ! mv -T -- "$bundle" "$target"; then
+        mv -T -- "$backup/$tag" "$target"
+        exit 1
+    fi
+    rm -rf -- "$backup"
+else
+    mv -T -- "$bundle" "$target"
+fi
+echo "Quantru continuation engine available at $target"
