@@ -14,6 +14,10 @@ The response footer shows generated token count and cumulative decoding throughp
 
 Click the tools icon beside the message field to see the available switches. You can leave multiple tools enabled and use them within the same response. Models that support batches can request several calls at once and receive their results together. To enable Pencil, select a block with its pencil button. The Web tool uses Exa to search and read public pages. When the model uses it, Quantru sends the search query and objective or the requested URLs to Exa. The chat shows the returned sources before the model continues the answer.
 
+## Models folder
+
+Set **Models folder** at the top of the llama.cpp settings to list local conversation GGUF models from that folder and its direct subfolders. The folder is shared by the normal and advanced profiles. Select a model in the composer to use it in all chats, or select **Use model from settings** to return to the active profile’s model source. Keep all parts of a split GGUF together in the same directory. Files in use by the image backend are managed in **stable-diffusion.cpp** settings.
+
 ## Image generation
 
 Open **stable-diffusion.cpp** settings and select compatible local diffusion model, text encoder, and VAE files. Optional vision encoders and LoRAs can be selected separately. Choose resolution, steps, sampler, scheduler, CFG, seed, and memory options appropriate to the model; the defaults are not universal recommendations.

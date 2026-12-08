@@ -2,12 +2,11 @@
 import json
 import hashlib
 import re
-import pathlib
-import struct
 import threading
 import urllib.request
 from functools import lru_cache
 from . import llama_client
+from .gguf import file_identity, read_metadata
 
 BUDGETS={'low':512,'medium':2048,'high':8192,'max':32768}
 NATIVE=('minimal','low','medium','high','xhigh','max')
@@ -15,64 +14,11 @@ _cache={}
 _lock=threading.RLock()
 _MARKERS=('enable_thinking','<think>','<|think|>','reasoning_content','reasoning_effort','reasoning_strength','<|channel|>thought','<|channel>thought','<start_of_turn>thought')
 
-def file_identity(value):
-    if not value:return None
-    try:
-        p=pathlib.Path(value)
-        st=p.stat()
-        return (str(p),st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)
-    except OSError:return None
-
 @lru_cache(maxsize=16)
 def gguf_metadata(identity):
-    # Read the GGUF metadata only, never tensor data or load model weights.
-    if identity is None:return {}
-    sizes={0:1,1:1,2:2,3:2,4:4,5:4,6:4,7:1,10:8,11:8,12:8}
-    limit=min(identity[3],256*1024*1024)
-    result={}
-    try:
-        with open(identity[0],'rb') as f:
-            def read(n):
-                if n<0 or f.tell()+n>limit:raise ValueError('Invalid metadata size')
-                b=f.read(n)
-                if len(b)!=n:raise ValueError('Truncated GGUF')
-                return b
-            def u32():return struct.unpack('<I',read(4))[0]
-            def u64():return struct.unpack('<Q',read(8))[0]
-            def skip(n):
-                if n<0 or f.tell()+n>limit:raise ValueError('Invalid metadata size')
-                f.seek(n,1)
-            def string(keep=False):
-                n=u64()
-                if keep:
-                    if n>4*1024*1024:raise ValueError('Oversized metadata string')
-                    return read(n).decode('utf-8','replace')
-                skip(n)
-            def value(t,keep=False):
-                if t==8:return string(keep)
-                if t==9:
-                    item=u32();n=u64()
-                    if n>8_000_000 or item==9:raise ValueError('Invalid metadata array')
-                    if item in sizes:skip(n*sizes[item])
-                    elif item==8:
-                        for _ in range(n):string()
-                    else:raise ValueError('Unknown metadata array type')
-                    return None
-                if t not in sizes:raise ValueError('Unknown metadata type')
-                if keep and t==7:return bool(read(1)[0])
-                skip(sizes[t])
-            if read(4)!=b'GGUF' or u32() not in (2,3):return {}
-            u64();count=u64()
-            if count>100_000:return {}
-            for _ in range(count):
-                key=string(True)
-                keep=key.startswith('tokenizer.chat_template') or key in ('clip.has_vision_encoder','clip.has_audio_encoder')
-                t=u32()
-                v=value(t,keep)
-                if keep and v is not None:result[key]=v
-    except (OSError,ValueError,struct.error):
-        return {}
-    return result
+    return read_metadata(identity,lambda key:key.startswith('tokenizer.chat_template')
+                         or key in ('clip.has_vision_encoder','clip.has_audio_encoder'))
+
 
 def template_support(template):
     return isinstance(template,str) and any(x in template for x in _MARKERS)

@@ -390,6 +390,20 @@ html,body,.chat-open,.chat-rename input {
 .web-step summary{cursor:pointer}
 .web-step pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0 10px;max-height:240px;overflow:auto;font:inherit;user-select:text}
 
+.model-control{position:relative;flex:none}
+.model-control[hidden],.model-menu[hidden]{display:none}
+.model-toggle{display:flex;align-items:center;gap:4px;max-width:clamp(88px,19vw,172px);height:32px;padding:0 8px;border:0;border-radius:8px;background:none;color:#ddd;font:13px system-ui;cursor:pointer}
+.model-toggle:hover,.model-toggle[aria-expanded="true"]{background:#424242}
+.model-toggle:disabled{opacity:.55;cursor:default}
+.model-toggle svg{width:12px;height:12px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.model-label{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.model-menu{position:absolute;right:0;bottom:calc(100% + 12px);z-index:31;width:min(288px,calc(100vw - 70px));max-height:min(360px,58dvh);overflow:auto;padding:5px;border:1px solid #505050;border-radius:12px;background:#303030;box-shadow:0 6px 20px #0005}
+.model-menu button{display:block;width:100%;border:0;border-radius:7px;background:none;padding:8px 10px;text-align:left;overflow-wrap:anywhere;color:#eee;font:13px system-ui;cursor:pointer}
+.model-menu button:hover,.model-menu button:focus-visible{background:#424242}
+.model-menu button[aria-pressed="true"]{color:#c6daff;background:#394352;cursor:default}
+.model-menu button small{display:block;margin-top:3px;color:#bbb}
+.model-menu-note{margin:5px 10px;color:#aaa;font:12px/1.4 system-ui}
+
 .quantru-panel > #image-settings-open{flex-shrink:0}
 
 /* Compact reasoning menu; no additional permanent controls. */

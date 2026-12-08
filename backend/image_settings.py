@@ -85,6 +85,20 @@ def reference_projector(c):
 
 def load():
     return validate(json.loads(FILE.read_text()) if FILE.exists() else DEFAULTS)
+
+def configured_assets():
+    """Find files reserved by the image profile even if another component is missing."""
+    try:data=json.loads(FILE.read_text())
+    except (OSError,ValueError):return set()
+    if not isinstance(data,dict):return set()
+    assets=set()
+    for key in ('diffusion','encoder','vae','llm_vision','clip_vision'):
+        value=data.get(key)
+        if not isinstance(value,str) or not value:continue
+        try:assets.add(pathlib.Path(value).expanduser().resolve())
+        except (OSError,ValueError,RuntimeError):pass
+    return assets
+
 def save(data):
     data=validate(data)
     with tempfile.NamedTemporaryFile(mode='w',dir=FILE.parent,delete=False) as f:

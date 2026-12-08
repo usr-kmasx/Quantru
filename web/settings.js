@@ -114,6 +114,7 @@
   const apply=dialog.querySelector('.settings-apply');
   const reset=dialog.querySelector('.settings-reset');
   const normalPanel=isImage?form:form.querySelector('#llama-settings-normal-panel');
+  const sharedPanel=form.querySelector('#llama-settings-shared-panel');
   const advancedPanel=form.querySelector('#llama-settings-advanced-panel');
   const advancedToggle=form.querySelector('#llama-settings-advanced');
   const profileAdd=dialog.querySelector('.settings-profile-add');
@@ -132,6 +133,7 @@
   let draftProfileId=null, profileApplyRequested=false, profileBusy=false;
   let cancelProfileRename=null;
   let loraList=null, loraAdd=null, resolutionPresetButtons=[];
+  let modelsFolder=null;
   const resolutionPresets=[
     ['Default · 512×512',512,512],
     ['Square · 768×768',768,768],
@@ -154,8 +156,8 @@
     const browse=make('button','settings-browse');
     browse.type='button';
     browse.dataset.kind=kind;
-    browse.title='Browse model files';
-    browse.setAttribute('aria-label','Browse model files');
+    browse.title=kind==='directory'?'Browse folders':'Browse model files';
+    browse.setAttribute('aria-label',browse.title);
     const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
     svg.setAttribute('viewBox','0 0 24 24');
     svg.setAttribute('aria-hidden','true');
@@ -479,7 +481,7 @@
     const query=searchText(literal);
     const shortFlag=/^-[a-z\d]+$/i.test(literal);
     let matches=0;
-    for(const section of panel.children){
+    for(const section of [...sharedPanel.children,...panel.children]){
       let sectionMatches=0;
       for(const row of section.querySelectorAll('.settings-row')){
         const flags=row.searchFlags||[];
@@ -501,6 +503,7 @@
     advancedPanel.hidden=!active;
     normalPanel.hidden=active;
     advancedPanel.disabled=busy||!active;
+    sharedPanel.disabled=busy;
     normalPanel.disabled=busy||active;
     advancedToggle.disabled=busy||(!active&&!advancedControls.size);
     profileAdd.hidden=!active;
@@ -592,6 +595,7 @@
   function fill(config){
     fillNormal(config);
     if(advancedToggle){
+      modelsFolder.value=config.models_directory||'';
       advancedToggle.checked=!!config.advanced?.enabled;
       draftProfileId=config.advanced?.profile_id||null;
       profileApplyRequested=false;
@@ -619,12 +623,13 @@
   }
   function values(){
     if(isImage)return normalValues();
+    const models_directory=modelsFolder.value.trim();
     if(!advancedToggle.checked){
-      return {...normalValues(),advanced:{enabled:false,overrides:info.config.advanced?.overrides||{}}};
+      return {...normalValues(),models_directory,advanced:{enabled:false,overrides:info.config.advanced?.overrides||{}}};
     }
     const advanced={enabled:true,overrides:advancedValues()};
     if(draftProfileId)advanced.profile_id=draftProfileId;
-    return {advanced};
+    return {advanced,models_directory};
   }
   function profileChanged(current){
     const saved=info.config.advanced||{enabled:false,overrides:{}};
@@ -662,7 +667,7 @@
     status.textContent='Loading settings…'; apply.disabled=true; reset.disabled=true;
     info=null;
     if(advancedToggle){
-      normalPanel.disabled=true;advancedPanel.disabled=true;advancedToggle.disabled=true;
+      normalPanel.disabled=true;advancedPanel.disabled=true;advancedToggle.disabled=true;sharedPanel.disabled=true;
       profileAdd.disabled=true;savedProfiles.disabled=true;
     }
     try{
@@ -673,6 +678,19 @@
     }catch(error){status.textContent=error.message;}
   }
   build();
+  if(sharedPanel){
+    const section=make('section','settings-category');
+    const list=make('div','settings-list');
+    const row=make('div','settings-row settings-path');
+    const label=make('div','settings-label');
+    label.append(make('span','settings-name','Models folder'),
+      make('small','settings-description','Lists local GGUF models in the chat selector for both profiles.'));
+    modelsFolder=make('input','settings-control');
+    modelsFolder.type='text';modelsFolder.spellcheck=false;modelsFolder.autocomplete='off';
+    modelsFolder.setAttribute('aria-label','Models folder');
+    row.searchText='models folder directory shared local gguf';row.searchFlags=['--models-dir'];
+    row.append(label,pathControl(modelsFolder,'directory'));list.append(row);section.append(list);sharedPanel.append(section);
+  }
   if(search){
     profileAdd.addEventListener('click',()=>manageProfile({action:'create',overrides:advancedValues()}));
     profileSelect.addEventListener('click',()=>setProfilesOpen(savedProfilesList.hidden));

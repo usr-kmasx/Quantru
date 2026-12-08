@@ -4,7 +4,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import hashlib, os, http.client
 import json, urllib.request, urllib.error, threading, signal, time, uuid
-from backend import engine, llama_client, llama_continuation, llama_options, llama_profiles, settings, voice_capture, chat_history, chat_tools, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery, html_edit, exa
+from backend import engine, llama_client, llama_continuation, llama_options, llama_profiles, settings, voice_capture, chat_history, chat_tools, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery, html_edit, exa, model_catalog
 from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parent / 'web'
@@ -99,6 +99,17 @@ def settings_info():
             'saved_profiles':saved_profiles,'saved_profiles_error':saved_profiles_error,
             'loading': loading}
 
+def model_selection(data):
+    selected=data.get('catalog_model','')
+    configured=data.get('model','')
+    if settings.advanced_enabled(data):
+        overrides=data['advanced']['overrides']
+        configured=(llama_options.value(overrides,'--model') or (engine.active_properties or {}).get('model_path') or '')
+    path=Path(selected or configured)
+    shard=llama_profiles.SPLIT_GGUF.fullmatch(path.name)
+    return {'folder':bool(data.get('models_directory')),'selected':selected,
+            'name':shard[1] if shard else path.stem}
+
 
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
@@ -143,8 +154,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self.json_response(400,{'error':str(error)})
         return self.json_response(200,result)
 
-    def apply_settings(self):
-        global config, loading, process, sleeping, last_activity
+    def apply_settings(self,*,select_model=False):
         origin = self.headers.get('Origin')
         if origin and origin != f'http://{self.headers.get("Host")}':
             return self.json_response(403, {'error':'Origin not allowed'})
@@ -154,31 +164,48 @@ class Handler(SimpleHTTPRequestHandler):
             length = int(self.headers.get('Content-Length','0'))
             if not 0 < length <= 524288: raise ValueError('Invalid payload size')
             updates = json.loads(self.rfile.read(length))
+            if select_model and (not isinstance(updates,dict) or updates.keys()!={'model'}):
+                raise ValueError('Invalid model selection.')
         except (ValueError, TypeError, OSError) as e:
             return self.json_response(400, {'error':str(e)})
+        make_candidate=(lambda old:settings.catalog_candidate(old,updates['model'])) if select_model else (
+            lambda old:settings.profile_candidate(old,updates))
+        return self.change_llama_settings(make_candidate,select_model=select_model)
+
+    def change_llama_settings(self,make_candidate,*,select_model):
+        global config, loading, process, sleeping, last_activity
+        def report():
+            if config.get('models_directory')!=old.get('models_directory'):
+                model_catalog.preload(config['models_directory'])
+            return model_selection(config) if select_model else settings_info()
         with state_lock:
-            if loading or active_requests or voice_capture.session:
+            if loading or active_requests or image_busy or voice_capture.session:
                 return self.json_response(409, {'error':'Wait until generation or loading finishes.'})
             old = config
             try:
-                candidate=settings.profile_candidate(old,updates)
-                if settings.advanced_enabled(candidate):
+                candidate=make_candidate(old)
+                changed = {k for k in candidate if candidate[k] != old.get(k)}
+                folder_only=changed=={'models_directory'}
+                if settings.advanced_enabled(candidate) and not folder_only:
                     options=llama_options.catalog(engine.current())
                     if not options:raise ValueError('The llama.cpp options are unavailable until the engine is installed.')
                     overrides=llama_options.validate_overrides(candidate['advanced']['overrides'],options)
-                    llama_client.from_overrides(overrides,os.environ,engine.ROOT)
+                    runtime=settings.with_catalog_model(candidate)
+                    llama_client.from_overrides(settings.advanced_overrides(runtime),os.environ,engine.ROOT)
                     if missing:=settings.missing_paths(candidate):
                         raise ValueError('Model files unavailable: '+', '.join(missing))
                     candidate['advanced']['overrides']=overrides
             except (ValueError,TypeError,OSError,RuntimeError) as error:
                 return self.json_response(400, {'error':str(error)})
-            changed = {k for k in candidate if candidate[k] != old.get(k)}
-            named_profile=settings.advanced_enabled(candidate) and 'profile_id' in candidate['advanced']
+            named_profile=(not select_model and settings.advanced_enabled(candidate) and 'profile_id' in candidate['advanced']
+                           and not folder_only)
             restart = bool(changed - settings.RUNTIME or named_profile)
             if not restart or sleeping:
                 try:
-                    config = settings.save(candidate)
-                    return self.json_response(200, settings_info())
+                    config = settings.save(candidate,check_files=not folder_only)
+                    return self.json_response(200,report())
+                except ValueError as e:
+                    return self.json_response(400,{'error':str(e)})
                 except OSError as e:
                     return self.json_response(500, {'error':str(e)})
             if not settings.configured(candidate):
@@ -188,7 +215,9 @@ class Handler(SimpleHTTPRequestHandler):
                     process = None
                     engine.clear_active()
                     sleeping = True
-                    return self.json_response(200, settings_info())
+                    return self.json_response(200,report())
+                except ValueError as e:
+                    return self.json_response(400,{'error':str(e)})
                 except OSError as e:
                     return self.json_response(500, {'error':str(e)})
             loading = True
@@ -197,7 +226,7 @@ class Handler(SimpleHTTPRequestHandler):
             stop_engine(process)
             process = engine.start(candidate, check_updates=False)
             config = settings.save(candidate)
-            result = 200, settings_info()
+            result = 200, None
         except Exception as e:
             try:
                 stop_engine(process)
@@ -205,12 +234,15 @@ class Handler(SimpleHTTPRequestHandler):
                 config = old
                 result = 400, {'error':f'Configuration rejected; previous settings restored. {e}'}
             except Exception as rollback:
+                process=None
+                sleeping=True
+                engine.clear_active()
                 result = 500, {'error':f'Load failed; rollback failed: {rollback}'}
         finally:
             with state_lock:
                 loading = False
                 last_activity = time.monotonic()
-        if result[0] == 200: result = 200, settings_info()
+        if result[0] == 200: result = 200, report()
         return self.json_response(*result)
 
     def apply_image_settings(self):
@@ -289,9 +321,9 @@ class Handler(SimpleHTTPRequestHandler):
         if self.command=='POST':
             if self.headers.get('Origin')!='http://'+host or self.headers.get_content_type()!='application/json':
                 self.send_error(403);return False
-            allowed=path.path in ('/v1/chat/completions','/api/chats/begin','/api/chats/finish','/api/chats/delete','/api/chats/rename','/api/chats/html-diagnostics','/api/shell/stop')
+            allowed=path.path in ('/v1/chat/completions','/api/chats/begin','/api/chats/finish','/api/chats/delete','/api/chats/rename','/api/chats/html-diagnostics','/api/shell/stop','/api/models/selection')
         else:
-            allowed=(path.path in ('/','/index.html','/__version','/api/health','/api/reasoning','/api/image/status','/api/voice/status','/api/chats','/api/chats/page','/api/chats/content','/api/chats/media','/api/chats/generated-image','/api/chats/viewed-image','/api/chats/sync','/api/mobile/heartbeat') or
+            allowed=(path.path in ('/','/index.html','/__version','/api/health','/api/reasoning','/api/image/status','/api/voice/status','/api/chats','/api/chats/page','/api/chats/content','/api/chats/media','/api/chats/generated-image','/api/chats/viewed-image','/api/chats/sync','/api/mobile/heartbeat','/api/models/catalog') or
                 (not path.path.startswith('/api/') and self.static_allowed(path.path)))
         if not allowed:self.send_error(403)
         return allowed
@@ -365,6 +397,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.apply_image_settings()
         if self.path == '/api/settings/profiles':
             return self.saved_llama_profiles()
+        if self.path == '/api/models/selection':
+            return self.apply_settings(select_model=True)
         if self.path == '/api/settings':
             return self.apply_settings()
         if self.path != '/v1/chat/completions':
@@ -497,6 +531,7 @@ class Handler(SimpleHTTPRequestHandler):
             if settings.advanced_enabled(current_config):
                 current_config=engine.effective_config(current_config)
             else:
+                current_config=settings.with_catalog_model(current_config)
                 for key in ('temperature','top_k','top_p','min_p','repeat_penalty','presence_penalty','frequency_penalty','seed'):
                     payload.setdefault(key,current_config[key])
                 if current_config['max_tokens'] > 0:
@@ -1440,6 +1475,13 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if not self.request_allowed():return
         path=urlparse(self.path)
+        if path.path=='/api/models/catalog':
+            snapshot=config
+            result=model_selection(snapshot)
+            try:models=model_catalog.scan(snapshot.get('models_directory',''))
+            except (ValueError,OSError) as error:
+                return self.json_response(200,{**result,'models':[],'error':str(error)})
+            return self.json_response(200,{**result,'models':[{'id':model.id,'name':model.name} for model in models]})
         if path.path=='/api/mobile/status':
             if not self.is_desktop():return self.json_response(403,{'error':'Desktop authorization required.'})
             return self.json_response(200,mobile_access.status())
@@ -1507,6 +1549,7 @@ class Handler(SimpleHTTPRequestHandler):
             with state_lock:
                 result=reasoning.capabilities(engine.reasoning_config(config),engine.connection(),None if loading or image_busy or sleeping else process,refresh=True)
                 result['revision']=reasoning.revision(config)
+                result['model_selection']=model_selection(config)
                 if settings.advanced_enabled(config):result['model']+='\nadvanced'
             return self.json_response(200,result)
         if self.path == '/api/health':
@@ -1559,6 +1602,7 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__ == '__main__':
     engine_updates.recover()
     chat_history.init()
+    model_catalog.preload(config.get('models_directory',''))
     def terminate(*_):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, terminate)

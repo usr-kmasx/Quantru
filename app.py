@@ -433,6 +433,7 @@ class Quantru(Adw.Application):
                 'gguf':('GGUF models',('*.gguf',)),
                 'image':('Image models',('*.gguf','*.safetensors')),
                 'lora':('LoRA adapters',('*.safetensors','*.ckpt')),
+                'directory':('Models folder',()),
             }
             name,patterns=filters[kind]
             current=data.get('current','')
@@ -440,18 +441,21 @@ class Quantru(Adw.Application):
         except (ValueError,TypeError,KeyError):
             reply.return_error_message('Invalid file selection request.')
             return True
-        dialog=Gtk.FileDialog(title='Choose model file',modal=True)
-        filter_=Gtk.FileFilter()
-        filter_.set_name(name)
-        for pattern in patterns:filter_.add_pattern(pattern)
-        filter_list=Gio.ListStore.new(Gtk.FileFilter)
-        filter_list.append(filter_)
-        dialog.set_filters(filter_list)
-        dialog.set_default_filter(filter_)
+        directory=kind=='directory'
+        dialog=Gtk.FileDialog(title='Choose models folder' if directory else 'Choose model file',modal=True)
+        if not directory:
+            filter_=Gtk.FileFilter()
+            filter_.set_name(name)
+            for pattern in patterns:filter_.add_pattern(pattern)
+            filter_list=Gio.ListStore.new(Gtk.FileFilter)
+            filter_list.append(filter_)
+            dialog.set_filters(filter_list)
+            dialog.set_default_filter(filter_)
         try:
             path=pathlib.Path(current).expanduser()
             if current and path.is_absolute():
-                if path.is_file():dialog.set_initial_file(Gio.File.new_for_path(str(path)))
+                if directory and path.is_dir():dialog.set_initial_folder(Gio.File.new_for_path(str(path)))
+                elif not directory and path.is_file():dialog.set_initial_file(Gio.File.new_for_path(str(path)))
                 elif path.parent.is_dir():dialog.set_initial_folder(Gio.File.new_for_path(str(path.parent)))
         except (OSError,ValueError,RuntimeError):pass
         self.model_picker_open=True
@@ -460,13 +464,14 @@ class Quantru(Adw.Application):
         def selected(d,result):
             self.model_picker_open=False
             try:
-                file=d.open_finish(result)
+                file=d.select_folder_finish(result) if directory else d.open_finish(result)
                 chosen=file.get_path() if file else None
-                if chosen and pathlib.Path(chosen).suffix.lower() not in {pat[1:] for pat in patterns}:chosen=None
+                if chosen and not directory and pathlib.Path(chosen).suffix.lower() not in {pat[1:] for pat in patterns}:chosen=None
                 pending.return_value(JSC.Value.new_string(context,chosen) if chosen else JSC.Value.new_null(context))
             except GLib.Error:
                 pending.return_value(JSC.Value.new_null(context))
-        dialog.open(self.window,None,selected)
+        if directory:dialog.select_folder(self.window,None,selected)
+        else:dialog.open(self.window,None,selected)
         return True
 
     def download_started(self,session,download):

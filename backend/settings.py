@@ -4,9 +4,11 @@ import pathlib
 import tempfile
 
 if __package__:
-    from . import llama_profiles
+    from . import llama_options, llama_profiles, model_catalog
 else:
+    import llama_options
     import llama_profiles
+    import model_catalog
 
 ROOT = pathlib.Path(__file__).resolve().parent
 MODELS = ROOT / 'models'
@@ -14,6 +16,7 @@ FILE = ROOT / 'settings.json'
 DEFAULTS = {
     'model': '',
     'mmproj': '',
+    'models_directory': '', 'catalog_model': '',
     'context': 8192, 'thinking': True, 'max_tokens': -1,
     'gpu_mode': 'vram-first', 'gpu_margin': 768, 'flash_attention': 'on',
     'cache_k': 'q4_0', 'cache_v': 'q4_0', 'cache_prompt': True,
@@ -24,7 +27,7 @@ DEFAULTS = {
     'seed': -1, 'auto_update': True,
     'spec_method': 'none', 'draft_model': '', 'draft_tokens': 3, 'draft_min': 0,
 }
-RUNTIME = {'thinking','max_tokens','temperature','top_k','top_p','min_p',
+RUNTIME = {'models_directory','thinking','max_tokens','temperature','top_k','top_p','min_p',
            'repeat_penalty','presence_penalty','frequency_penalty','seed','auto_update'}
 INTS = {'draft_tokens':(1,128),'draft_min':(0,128),'context':(512,262144),'max_tokens':(-1,262144),'gpu_margin':(128,4096),
         'batch':(32,8192),'ubatch':(32,8192),'threads':(1,64),'threads_batch':(1,64),
@@ -55,8 +58,8 @@ def validate(data,check_files=True):
         raise ValueError('Unknown setting')
     advanced = data.get('advanced', {'enabled':False,'overrides':{}})
     validate_advanced(advanced)
-    check_files=check_files and not advanced['enabled']
     result = {**DEFAULTS, **data, 'advanced':advanced}
+    check_files=check_files and not advanced['enabled'] and not result['catalog_model']
     for key,value in result.items():
         if key in INTS:
             lo,hi=INTS[key]
@@ -75,6 +78,17 @@ def validate(data,check_files=True):
             if not pathlib.Path(value).expanduser().is_absolute() or path.suffix.lower() != '.gguf' or (check_files and not path.is_file()):
                 raise ValueError(f'{key}: choose an existing local GGUF')
             result[key]=str(path)
+        elif key=='models_directory':
+            if not isinstance(value,str) or '\0' in value or len(value)>4096:
+                raise ValueError('Invalid models folder.')
+            if value:
+                path=pathlib.Path(value).expanduser()
+                if not path.is_absolute():raise ValueError('Choose an absolute path for the models folder.')
+                result[key]=str(path)
+        elif key=='catalog_model' and value!='':
+            if not result['models_directory'] or not model_catalog.valid_id(value):
+                raise ValueError('Choose a model from the configured folder.')
+            if not model_catalog.within_depth(value):result[key]=''
     method = result['spec_method']
     if method not in ('none','draft-mtp') and not result['draft_model']:
         raise ValueError('This method requires a compatible draft GGUF.')
@@ -103,21 +117,70 @@ def advanced_overrides(config):
     return overrides
 
 def profile_candidate(current, updates):
-    if not isinstance(updates,dict) or set(updates) - (set(DEFAULTS)|{'advanced'}):
+    if not isinstance(updates,dict) or set(updates) - ((set(DEFAULTS)|{'advanced'})-{'catalog_model'}):
         raise ValueError('Unknown setting')
     advance=updates.get('advanced',{'enabled':False,'overrides':{}})
     validate_advanced(advance)
+    common={}
+    if 'models_directory' in updates:
+        folder=updates['models_directory']
+        if not isinstance(folder,str) or '\0' in folder or len(folder)>4096:
+            raise ValueError('Invalid models folder.')
+        folder=str(pathlib.Path(folder).expanduser()) if folder else ''
+        if folder!=current.get('models_directory',''):
+            if folder and not pathlib.Path(folder).is_dir():raise ValueError('Choose an existing models folder.')
+            common={'models_directory':folder,'catalog_model':''}
     if advance['enabled']:
-        return validate({**current,'advanced':advance})
-    ordinary={k:v for k,v in updates.items() if k!='advanced'}
+        return validate({**current,**common,'advanced':advance})
+    ordinary={k:v for k,v in updates.items() if k not in ('advanced','models_directory')}
     saved_advanced={'overrides':{},**current.get('advanced',{}),'enabled':False}
-    return validate({**current,**ordinary,'advanced':saved_advanced})
+    changes_profile=any(current.get(key)!=value for key,value in ordinary.items()) or advanced_enabled(current)
+    return validate({**current,**ordinary,**common,'advanced':saved_advanced},check_files=changes_profile or not common)
+
+def catalog_candidate(current,model_id):
+    if model_id!='':model_catalog.select(current.get('models_directory',''),model_id)
+    return validate({**current,'catalog_model':model_id},check_files=False)
+
+def with_catalog_model(config):
+    """Resolve the selected GGUF only in the launch settings, keeping both profiles intact."""
+    model_id=config.get('catalog_model')
+    if not model_id:return config
+    model=model_catalog.select(config['models_directory'],model_id)
+    path=str(model.path)
+    projector=str(model.projector or '')
+    result={**config,'catalog_model':''}
+    if not advanced_enabled(config):
+        if config['model']!=str(model.path.resolve()):
+            result.update(mmproj=projector,draft_model='',spec_method='none')
+        elif not config['mmproj'] and projector:
+            result['mmproj']=projector
+        return {**result,'model':path}
+
+    overrides=advanced_overrides(config).copy()
+    configured=llama_options.value(overrides,'--model')
+    same_model=bool(configured and (ROOT/configured).resolve()==model.path.resolve())
+    overrides={key:rows for key,rows in overrides.items() if not llama_profiles.is_model_source(key)}
+    overrides['--model']=[['--model',path]]
+    if not same_model:
+        for key in ('--shard','--mmproj','--mmproj-url','--spec-draft-model','--spec-draft-hf'):
+            overrides.pop(key,None)
+        methods=[]
+        for flag,value in overrides.pop('--spec-type',[]):
+            retained=[method for method in value.split(',') if not method.startswith('draft-')]
+            if retained:methods.append([flag,','.join(retained)])
+        if methods:overrides['--spec-type']=methods
+    if projector and '--mmproj' not in overrides and '--mmproj-url' not in overrides and llama_options.value(overrides,'--mmproj-auto') is not False:
+        overrides['--mmproj']=[['--mmproj',projector]]
+    return {**result,'advanced':{**config['advanced'],'overrides':overrides}}
 
 def configured(data):
+    if data.get('catalog_model'):return True
     if not advanced_enabled(data):return bool(data['model'])
     return llama_profiles.model_configured(advanced_overrides(data))
 
 def missing_paths(data):
+    if data.get('catalog_model'):
+        return [] if model_catalog.available(data['models_directory'],data['catalog_model']) else ['catalog_model']
     if advanced_enabled(data):
         options=advanced_overrides(data)
         missing=[]
@@ -129,8 +192,8 @@ def missing_paths(data):
     return [key for key in ('model','mmproj','draft_model')
             if data.get(key) and not pathlib.Path(data[key]).is_file()]
 
-def save(data):
-    data=validate(data)
+def save(data,*,check_files=True):
+    data=validate(data,check_files=check_files)
     with tempfile.NamedTemporaryFile(mode='w',dir=ROOT,delete=False) as f:
         tmp=pathlib.Path(f.name); json.dump(data,f,indent=2); f.write('\n')
     tmp.replace(FILE)

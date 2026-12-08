@@ -1,6 +1,11 @@
 const form = document.querySelector('.composer');
 const input = form.querySelector('textarea');
 const send = form.querySelector('.send');
+const modelControl=form.querySelector('.model-control');
+const modelToggle=modelControl.querySelector('.model-toggle');
+const modelLabel=modelControl.querySelector('.model-label');
+const modelMenu=modelControl.querySelector('.model-menu');
+let modelSelection={folder:false,selected:'',name:''}, modelChanging=false, modelMenuRequest=0;
 const sendIcon = send.innerHTML;
 const stopIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/></svg>';
 let activeRequest = null;
@@ -185,6 +190,83 @@ function renderReasoningMenu(){
 reasoningToggle.onclick=()=>{if(!reasoningMenu.hidden){closeReasoning();return;}renderReasoningMenu();reasoningMenu.hidden=false;reasoningToggle.setAttribute('aria-expanded','true');};
 document.addEventListener('pointerdown',e=>{if(!reasoningControl.contains(e.target))closeReasoning();});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!reasoningMenu.hidden){closeReasoning();reasoningToggle.focus();e.stopPropagation();}});
+function closeModelMenu(){
+  modelMenuRequest++;
+  modelMenu.hidden=true;
+  modelToggle.setAttribute('aria-expanded','false');
+}
+function updateModelSelector(){
+  modelControl.hidden=!modelSelection.folder;
+  modelLabel.textContent=modelSelection.name||'Choose model';
+  modelToggle.title=modelSelection.name?'Chat model: '+modelSelection.name:'Choose chat model';
+  modelToggle.disabled=busy||remotePending||modelChanging;
+  if((modelControl.hidden||busy||remotePending)&&!modelMenu.hidden)closeModelMenu();
+}
+function modelMenuNote(text){
+  const note=document.createElement('p');note.className='model-menu-note';note.textContent=text;
+  modelMenu.append(note);
+}
+async function changeDefaultModel(id){
+  if(modelChanging||busy||remotePending||id===modelSelection.selected)return;
+  modelChanging=true;
+  for(const button of modelMenu.querySelectorAll('button'))button.disabled=true;
+  update();renderIdleStatus();
+  try{
+    const response=await fetch('/api/models/selection',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:id})});
+    const data=await response.json();
+    if(!response.ok)throw Error(data.error||'Could not switch model.');
+    modelSelection=data;
+    closeModelMenu();
+    window.quantruRefreshReasoning();
+  }catch(error){
+    modelMenu.querySelector('.model-menu-note')?.remove();
+    modelMenuNote(error.message);
+  }finally{
+    modelChanging=false;
+    for(const button of modelMenu.querySelectorAll('button'))button.disabled=button.dataset.model===modelSelection.selected;
+    renderIdleStatus();update();
+  }
+}
+function renderModelMenu(data){
+  modelMenu.replaceChildren();
+  const counts=new Map();
+  for(const model of data.models)counts.set(model.name,(counts.get(model.name)||0)+1);
+  const options=[{id:'',name:'Use model from settings'},...data.models];
+  for(const {id,name} of options){
+    const option=document.createElement('button');option.type='button';option.dataset.model=id;
+    option.setAttribute('aria-pressed',String(id===data.selected));
+    option.disabled=id===data.selected;
+    const label=document.createElement('span');label.textContent=name;option.append(label);
+    if(counts.get(name)>1){const detail=document.createElement('small');detail.textContent=id;option.append(detail);}
+    option.onclick=()=>changeDefaultModel(id);
+    modelMenu.append(option);
+  }
+  if(data.error||!data.models.length)modelMenuNote(data.error||'No GGUF models found in this folder.');
+}
+modelToggle.onclick=async()=>{
+  if(!modelMenu.hidden){closeModelMenu();return;}
+  const request=++modelMenuRequest;
+  modelMenu.hidden=false;modelToggle.setAttribute('aria-expanded','true');
+  modelMenu.replaceChildren();modelMenuNote('Finding models…');
+  try{
+    const response=await fetch('/api/models/catalog',{cache:'no-store'});
+    if(!response.ok)throw Error('The model list is unavailable.');
+    const data=await response.json();
+    if(request!==modelMenuRequest)return;
+    modelSelection=data;
+    update();renderModelMenu(data);
+  }catch(error){
+    if(request!==modelMenuRequest)return;
+    modelMenu.replaceChildren();modelMenuNote(error.message);
+  }
+};
+document.addEventListener('pointerdown',event=>{
+  if(!modelChanging&&!modelMenu.hidden&&!modelControl.contains(event.target))closeModelMenu();
+});
+document.addEventListener('keydown',event=>{
+  if(event.key!=='Escape'||modelMenu.hidden||modelChanging)return;
+  event.preventDefault();closeModelMenu();modelToggle.focus({preventScroll:true});
+});
 async function refreshReasoning(){
   const request=++reasoningRequest;
   try{
@@ -194,6 +276,7 @@ async function refreshReasoning(){
     const changed=JSON.stringify(c)!==JSON.stringify(reasoningCaps);
     if(reasoningModel&&reasoningModel!==c.model)reasoningLevel='default';
     reasoningModel=c.model;reasoningCaps=c;
+    if(c.model_selection&&!modelChanging){modelSelection=c.model_selection;updateModelSelector();}
     if(c.supported===false||!reasoningOptions().includes(reasoningLevel))reasoningLevel='default';
     if(changed){try{sessionStorage.setItem('quantru.reasoning',reasoningLevel);sessionStorage.setItem('quantru.reasoningModel',reasoningModel);}catch(_){}if(!reasoningMenu.hidden)renderReasoningMenu();}
     updateReasoning();
@@ -238,7 +321,7 @@ function resizeComposer(){
   const visual=window.visualViewport;
   const viewport=mobileChatLayout?chatViewportHeight||Math.max(1,Math.floor(window.innerHeight)):Math.max(1,Math.floor(visual&&Math.abs(visual.scale-1)<.01?Math.min(window.innerHeight,visual.height):window.innerHeight));
   const limit=mobileChatLayout?Math.max(36,Math.floor(Math.min(expanded?viewport*.65:Math.min(240,viewport*.55),viewport-132))):expanded?Math.max(36,Math.floor(viewport*.65)):240;
-  const key=JSON.stringify([input.value,width,expanded,expanded?viewport:0,limit,reasoningControl.hidden]);
+  const key=JSON.stringify([input.value,width,expanded,expanded?viewport:0,limit,reasoningControl.hidden,modelControl.hidden,modelSelection.name]);
   if(key===composerMeasureKey)return;
   // Measure the compact and multiline layouts independently of the focused
   // textarea. Status polling must never temporarily shrink the real editor.
@@ -248,7 +331,7 @@ function resizeComposer(){
   mirror.inert=true;mirror.setAttribute('aria-hidden','true');
   mirror.style.width=width+'px';
   mirror.querySelectorAll('[id]').forEach(node=>node.removeAttribute('id'));
-  mirror.querySelectorAll('input[type=file],.reasoning-menu,.tool-menu').forEach(node=>node.remove());
+  mirror.querySelectorAll('input[type=file],.reasoning-menu,.tool-menu,.model-menu').forEach(node=>node.remove());
   const field=mirror.querySelector('textarea');
   field.value=input.value;field.tabIndex=-1;
   Object.assign(field.style,{height:'0px',minHeight:'0px',maxHeight:'none'});
@@ -282,10 +365,11 @@ function update() {
     send.title = busy ? 'Stop generating' : 'Send';
     send.setAttribute('aria-label', send.title);
   }
-  send.disabled = busy ? !!stopping : ((!input.value.trim() && (htmlToolEnabled || !selectedFiles.length)) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active'));
+  send.disabled = busy ? !!stopping : ((!input.value.trim() && (htmlToolEnabled || !selectedFiles.length)) || !ready || modelChanging || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active'));
   updateActions();
   historyControls();
   updateToolMenu();
+  updateModelSelector();
   updateReasoning();
   resizeComposer();
 }
@@ -785,6 +869,7 @@ function incompatibleAttachments(){
 function renderIdleStatus(){
   if(busy)return; // The active generation owns its own status.
   status.textContent=document.body.classList.contains('voice-active')||healthRefreshPending?''
+    :modelChanging?'Switching model…'
     :remotePending?'Generation in progress…'
     :serverInUse?'Quantru is busy…'
     :modelUnconfigured?(modelFilesMissing?'Model files unavailable. Update their paths in llama.cpp settings.':'Choose a chat model in llama.cpp settings.')
@@ -844,7 +929,7 @@ form.addEventListener('submit', async e => {
   const text = input.value.trim();
   const incompatibility=incompatibleAttachments();
   if(incompatibility){status.textContent=incompatibility;return;}
-  if ((!text && (htmlToolEnabled || !selectedFiles.length)) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active')) return;
+  if ((!text && (htmlToolEnabled || !selectedFiles.length)) || !ready || modelChanging || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active')) return;
   const turn = {text,files:selectedFiles.slice(),content:null,answer:'',html_edit:htmlToolEnabled,htmlTarget:htmlToolEnabled ? htmlEditTarget : null};
   cancelEdit();
   turns.push(turn);

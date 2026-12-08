@@ -15,7 +15,7 @@ else:
 
 _MODEL_SOURCES = ('--model', '--model-url', '--hf-repo', '--docker-repo', '--models-dir', '--models-preset')
 _ID = re.compile(r'[a-f0-9]{32}')
-_SPLIT_GGUF = re.compile(r'(.+)-(\d{5})-of-(\d{5})(\.gguf)', re.IGNORECASE)
+SPLIT_GGUF = re.compile(r'(.+)-(\d{5})-of-(\d{5})(\.gguf)', re.IGNORECASE)
 _ASSET_FLAGS = ('--lora', '--lora-scaled', '--control-vector', '--control-vector-scaled')
 _LOCK = threading.Lock()
 
@@ -134,14 +134,14 @@ def manage(directory, action, *, profile_id=None, name=None, overrides=None):
         return result
 
 
-def _model_file_exists(root, value):
+def model_file_exists(root, value):
     if not value:
         return True
     path = root / value
     try:
         if not path.is_file():
             return False
-        split = _SPLIT_GGUF.fullmatch(path.name)
+        split = SPLIT_GGUF.fullmatch(path.name)
         if split is None:
             return True
         prefix, _, count, extension = split.groups()
@@ -165,15 +165,15 @@ def available_overrides(overrides, root):
     usable = dict(overrides)
     main = llama_options.value(overrides, '--model')
     shards = overrides.get('--shard', [])
-    available_shards = _filter_values(shards, lambda shard: _model_file_exists(root, shard))
-    if not _model_file_exists(root, main) or shards != available_shards:
+    available_shards = _filter_values(shards, lambda shard: model_file_exists(root, shard))
+    if not model_file_exists(root, main) or shards != available_shards:
         # An incomplete model cannot be opened. Keep it on standby rather than
         # autoloading a different model through another source in the profile.
         usable = {key: rows for key, rows in usable.items() if not is_model_source(key) and key != '--shard'}
 
-    if not _model_file_exists(root, llama_options.value(overrides, '--mmproj')):
+    if not model_file_exists(root, llama_options.value(overrides, '--mmproj')):
         usable.pop('--mmproj', None)
-    if not _model_file_exists(root, llama_options.value(overrides, '--spec-draft-model')):
+    if not model_file_exists(root, llama_options.value(overrides, '--spec-draft-model')):
         usable.pop('--spec-draft-model', None)
         usable.pop('--spec-draft-hf', None)
         methods = _filter_values(overrides.get('--spec-type', []), lambda method: not method.startswith('draft-'))
@@ -186,7 +186,7 @@ def available_overrides(overrides, root):
             continue
         def exists(value):
             path = value.rsplit(':', 1)[0] if key.endswith('-scaled') else value
-            return _model_file_exists(root, path)
+            return model_file_exists(root, path)
 
         rows = _filter_values(overrides[key], exists)
         if rows:

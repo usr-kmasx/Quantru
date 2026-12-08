@@ -122,6 +122,8 @@ def connection():
     return active_endpoint if active_endpoint is not None else PORT
 
 def reasoning_config(config):
+    try:config=settings.with_catalog_model(config)
+    except (ValueError,OSError):return {**config,'model':'','mmproj':''}
     if not settings.advanced_enabled(config):return config
     options=settings.advanced_overrides(config)
     value=llama_options.value
@@ -194,7 +196,7 @@ def start_advanced(config,version,env,release):
 def start(config=None, check_updates=True):
     global active_profile
     clear_active()
-    c = settings.validate(config if config is not None else settings.load())
+    c = settings.validate(settings.with_catalog_model(config if config is not None else settings.load()))
     if not settings.configured(c):raise ValueError('Choose a chat model in llama.cpp settings first.')
     release = current()
     if release is None: release = update()

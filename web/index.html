@@ -56,6 +56,7 @@
   </div>
   <div class="llama-settings-body">
     <form id="llama-settings-form">
+      <fieldset class="settings-profile" id="llama-settings-shared-panel" aria-label="Shared model settings" disabled></fieldset>
       <fieldset class="settings-profile" id="llama-settings-normal-panel" aria-label="Normal settings" disabled></fieldset>
       <fieldset class="settings-profile" id="llama-settings-advanced-panel" aria-label="Advanced settings" hidden disabled></fieldset>
       <p class="settings-search-empty" role="status" hidden>No matching settings.</p>
@@ -122,6 +123,13 @@
     </div>
     <textarea rows="1" placeholder="Type a message..." aria-label="Message"></textarea>
     <div class="actions">
+      <div class="model-control" hidden>
+        <button class="model-toggle" type="button" aria-expanded="false" aria-controls="model-menu" aria-label="Choose chat model">
+          <span class="model-label">Model</span>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+        </button>
+        <div class="model-menu" id="model-menu" role="group" aria-label="Chat models" hidden></div>
+      </div>
       <button class="icon expand" type="button" aria-label="Expand editor" title="Expand editor"><svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/></svg></button>
       <div class="reasoning-control" hidden>
         <button class="icon reasoning-toggle" type="button" title="Reasoning" aria-label="Reasoning" aria-expanded="false" aria-haspopup="menu"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6m-5 3h4M8 14a6 6 0 1 1 8 0c-1 .8-1.5 2-1.5 3h-5c0-1-.5-2.2-1.5-3z"/></svg></button>
