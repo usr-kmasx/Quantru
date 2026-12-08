@@ -3,7 +3,7 @@ import json
 import base64
 import re
 import sqlite3
-from . import chat_history as archive, chat_tools, documents, html_edit, llama_client
+from . import chat_history as archive, chat_tools, documents, html_edit, image_generation, llama_client
 
 def init(db):
     # Triggers keep the index and summary consistent with edits and deletions.
@@ -162,13 +162,27 @@ def relevant_html_excerpt(chat, rows, question):
             return 'Relevant excerpt from the latest HTML version '+reference+': '+json.dumps(excerpts,ensure_ascii=False)
     return None
 
-def pair(row, original=None, generated=None):
+def pair(row, original=None, generated=None, exchanges=None):
     text=row['text']
     if original is not None:
         text=original
     elif row['files']!='[]':
         text=(text+'\n[Earlier attachments omitted due to context limits.]').strip()
     messages=[{'role':'user','content':text}]
+    if 'tool_context' in row.keys() and row['tool_context']:
+        saved=json.loads(row['tool_context'])
+        past=[dict(message) for message in (exchanges if exchanges is not None else saved['messages'])]
+        if generated is not None and exchanges is None:
+            image_ids={call['id'] for message in past for call in message.get('tool_calls',[])
+                       if call['function']['name']=='generate_image'}
+            image_result=next((message for message in reversed(past) if message.get('tool_call_id') in image_ids
+                               and 'Reference ID: generated_' in message['content']),None)
+            if image_result is not None:
+                reference=image_result['content'].split('Reference ID: ',1)[1].splitlines()[0]
+                image_result['content']=image_generation.inspection_content(generated)
+                image_result['content'][0]['text']+='\nReference ID: '+reference
+        answer=code_context(row) if row['html_change'] else saved['answer']
+        return [*messages,*past,{'role':'assistant','content':answer}]
     prompt=row['image_prompt']
     if prompt is not None:
         call_id='image_'+str(row['seq'])
@@ -228,6 +242,7 @@ def retrieve(db,chat,before,text):
       substr(t.answer,1,16000) AS answer,t.generation_id,t.timeline,t.html_change,g.prompt AS image_prompt
       FROM turn_search JOIN turns t ON t.rowid=turn_search.rowid
       LEFT JOIN generated_images g ON g.chat=t.chat AND g.seq=t.seq
+                AND g.idx=(SELECT MAX(idx) FROM generated_images WHERE chat=t.chat AND seq=t.seq)
       WHERE turn_search MATCH ? AND turn_search.chat=? AND turn_search.seq<?
       ORDER BY bm25(turn_search,0,0,2,1) LIMIT 8""",(query,chat,before)).fetchall()
     return [f"Turn {r['seq']} — User: {r['u'][:1200]}\nAssistant: {archival_answer(code_context(r),r['image_prompt'])[:1600]}" for r in rows]
@@ -245,6 +260,7 @@ def summarize(engine,chat,before,context,old,through,revision):
         rows=db.execute("""SELECT t.seq,substr(t.text,1,12000) AS text,
           substr(t.answer,1,16000) AS answer,t.generation_id,t.timeline,t.html_change,g.prompt AS image_prompt FROM turns t
           LEFT JOIN generated_images g ON g.chat=t.chat AND g.seq=t.seq
+                AND g.idx=(SELECT MAX(idx) FROM generated_images WHERE chat=t.chat AND seq=t.seq)
           WHERE t.chat=? AND t.seq>? AND t.seq<? ORDER BY t.seq LIMIT 16""",
           (chat,through,before)).fetchall()
     if not rows:return old
@@ -353,13 +369,14 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_targ
         # Read bounded candidate rows only. Large individual turns are not
         # silently truncated in the recent context; they remain searchable.
         rows=db.execute("""SELECT t.seq, CASE WHEN length(t.text)<=? THEN t.text END AS text,
-          CASE WHEN t.html_change IS NOT NULL OR length(t.answer)<=? THEN t.answer END AS answer,t.files,t.generation_id,t.timeline,t.html_change,
+          CASE WHEN t.html_change IS NOT NULL OR length(t.answer)<=? THEN t.answer END AS answer,t.files,t.generation_id,t.timeline,t.html_change,t.tool_context,
           length(CAST(t.content AS BLOB)) + COALESCE((SELECT sum(((length(b.data)+2)/3)*4) FROM attachment_links l JOIN attachment_blobs b ON b.digest=l.digest WHERE l.chat=t.chat AND l.seq=t.seq),0) AS content_size,g.prompt AS image_prompt,length(g.png) AS image_size,
           (SELECT group_concat(command_log,char(10)) FROM
            (SELECT CASE WHEN s.kind='view_all_images' THEN 'Inspected image directory: '||substr(s.command,1,1200)||char(10)||'Gallery lookup: read_gallery_results(seq='||s.seq||', idx='||s.idx||'). Resolve image numbers to exact paths; never guess.'||char(10)||'Status: '||s.status||char(10)||'Images analyzed: '||(SELECT count(*) FROM gallery_items i WHERE i.chat=s.chat AND i.seq=s.seq AND i.idx=s.idx AND i.status='viewed')||' of '||coalesce(s.gallery_total,0)||char(10)||'Historical observations (no image pixels attached): '||substr(s.output,-1500) WHEN s.kind='gallery_results' THEN 'Historical gallery lookup: '||substr(s.command,1,1200)||char(10)||'Retrieve exact paths again with read_gallery_results if needed.' WHEN s.kind='view_image' THEN 'Viewed image path: '||substr(s.command,1,1200)||char(10)||'Status: '||s.status||char(10)||'The image pixels are not attached to this historical context.'||char(10)||substr(s.output,-1500) ELSE 'Command: '||substr(s.command,1,1200)||char(10)||'Status: '||s.status||' exit='||coalesce(s.exit_code,'?')||char(10)||'Output: '||substr(s.output,-1500) END AS command_log
             FROM shell_runs s WHERE s.chat=t.chat AND s.seq=t.seq ORDER BY s.idx DESC LIMIT 3)) AS shell_context
           FROM turns t LEFT JOIN generated_images g ON g.chat=t.chat AND g.seq=t.seq
-          WHERE t.chat=? AND t.seq<? AND (t.answer<>'' OR g.prompt IS NOT NULL OR EXISTS(SELECT 1 FROM shell_runs s WHERE s.chat=t.chat AND s.seq=t.seq)) ORDER BY t.seq DESC LIMIT 64""",
+                AND g.idx=(SELECT MAX(idx) FROM generated_images WHERE chat=t.chat AND seq=t.seq)
+          WHERE t.chat=? AND t.seq<? AND (t.answer<>'' OR t.tool_context IS NOT NULL OR g.prompt IS NOT NULL OR EXISTS(SELECT 1 FROM shell_runs s WHERE s.chat=t.chat AND s.seq=t.seq)) ORDER BY t.seq DESC LIMIT 64""",
           (context*8,context*8,chat,seq)).fetchall()
         earliest=db.execute('SELECT min(seq) FROM turns WHERE chat=? AND seq<?',(chat,seq)).fetchone()[0]
         mem=db.execute('SELECT through,summary FROM chat_memory WHERE chat=?',(chat,)).fetchone()
@@ -396,7 +413,9 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_targ
             if not rows or rows[0]['seq']<previous_seq:
                 messages=previous_messages[:-1]+[latest]
             elif rows[0]['generation_id']==previous_generation and rows[0]['answer'] is not None:
-                messages=previous_messages[:-1]+pair(rows[0],previous_messages[-1]['content'])+[latest]
+                cached=conversation.tool_exchanges
+                exchanges=cached[2] if cached and cached[:2]==(previous_seq,previous_generation) else None
+                messages=previous_messages[:-1]+pair(rows[0],previous_messages[-1]['content'],exchanges=exchanges)+[latest]
             else:
                 messages=None
             if messages is not None:
@@ -414,7 +433,7 @@ def build(chat,seq,config,port,kwargs=None,allow_image_reference=False,html_targ
         original=None
         if row['text'] is None or row['answer'] is None:break
         p=pair(row)
-        if row['seq']==direct_image_seq:
+        if row['seq']==direct_image_seq and not row['tool_context']:
             for message in p:
                 if message['role']=='tool':
                     message['content']='Image generation completed successfully. The actual pixels of this result are supplied with the current user question.'

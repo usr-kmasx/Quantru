@@ -37,8 +37,8 @@ def init():
           chat TEXT NOT NULL,seq INTEGER NOT NULL,block_id TEXT NOT NULL,diagnostics TEXT NOT NULL,
           PRIMARY KEY(chat,seq,block_id),FOREIGN KEY(chat,seq) REFERENCES turns(chat,seq) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS generated_images(
-          chat TEXT NOT NULL,seq INTEGER NOT NULL,png BLOB NOT NULL,prompt TEXT NOT NULL,
-          PRIMARY KEY(chat,seq), FOREIGN KEY(chat,seq) REFERENCES turns(chat,seq) ON DELETE CASCADE);
+          chat TEXT NOT NULL,seq INTEGER NOT NULL,idx INTEGER NOT NULL,png BLOB NOT NULL,prompt TEXT NOT NULL,
+          PRIMARY KEY(chat,seq,idx), FOREIGN KEY(chat,seq) REFERENCES turns(chat,seq) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS shell_runs(
           chat TEXT NOT NULL,seq INTEGER NOT NULL,idx INTEGER NOT NULL,
           command TEXT NOT NULL,cwd TEXT NOT NULL,output TEXT NOT NULL DEFAULT '',
@@ -51,6 +51,14 @@ def init():
           FOREIGN KEY(chat,seq,idx) REFERENCES shell_runs(chat,seq,idx) ON DELETE CASCADE);
         UPDATE shell_runs SET status='interrupted' WHERE status='running';
         """)
+        db.execute('BEGIN IMMEDIATE')
+        if 'idx' not in {r[1] for r in db.execute('PRAGMA table_info(generated_images)')}:
+            db.execute('ALTER TABLE generated_images RENAME TO generated_images_legacy')
+            db.execute('''CREATE TABLE generated_images(
+                chat TEXT NOT NULL,seq INTEGER NOT NULL,idx INTEGER NOT NULL,png BLOB NOT NULL,prompt TEXT NOT NULL,
+                PRIMARY KEY(chat,seq,idx),FOREIGN KEY(chat,seq) REFERENCES turns(chat,seq) ON DELETE CASCADE)''')
+            db.execute('INSERT INTO generated_images SELECT chat,seq,1,png,prompt FROM generated_images_legacy')
+            db.execute('DROP TABLE generated_images_legacy')
         if 'generation_id' not in {r[1] for r in db.execute('PRAGMA table_info(turns)')}:
             db.execute('ALTER TABLE turns ADD COLUMN generation_id TEXT')
         if 'generation_stats' not in {r[1] for r in db.execute('PRAGMA table_info(turns)')}:
@@ -367,13 +375,17 @@ def user_text(chat,seq):
         row=db.execute('SELECT text FROM turns WHERE chat=? AND seq=?',(ident(chat),seqnum(seq))).fetchone()
         return row[0] if row else ''
 
-def store_image(chat,seq,png,prompt):
+def store_image(chat,seq,png,prompt,idx=1):
     with connect() as db:
-        db.execute('INSERT OR REPLACE INTO generated_images VALUES(?,?,?,?)',(ident(chat),seqnum(seq),png,prompt))
+        db.execute('INSERT OR REPLACE INTO generated_images VALUES(?,?,?,?,?)',(ident(chat),seqnum(seq),seqnum(idx),png,prompt))
 
-def generated_image(chat,seq):
+def generated_image(chat,seq,idx=None):
     with connect() as db:
-        row=db.execute('SELECT png FROM generated_images WHERE chat=? AND seq=?',(ident(chat),seqnum(seq))).fetchone()
+        key=(ident(chat),seqnum(seq))
+        if idx is None:
+            row=db.execute('SELECT png FROM generated_images WHERE chat=? AND seq=? ORDER BY idx DESC LIMIT 1',key).fetchone()
+        else:
+            row=db.execute('SELECT png FROM generated_images WHERE chat=? AND seq=? AND idx=?',(*key,seqnum(idx))).fetchone()
         return row[0] if row else None
 
 def start_shell(chat,seq,idx,command,cwd,kind='shell'):

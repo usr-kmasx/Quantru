@@ -368,16 +368,27 @@ html,body,.chat-open,.chat-rename input {
 .generated-image{display:block;width:auto;max-width:100%;max-height:560px;object-fit:contain;border-radius:12px;cursor:zoom-in}
 .generated-download{font-size:12px;color:#aaa;text-decoration:none;padding:5px 0}
 .generated-download:hover{color:#fff}
-.image-tool-hint{align-self:center;width:min(100%,768px);text-align:left;border:1px solid #454545;border-radius:10px;background:#303030;color:#ddd;padding:10px 14px;cursor:pointer;margin-bottom:6px}
-.image-tool-hint[hidden]{display:none}
-.image-tool-hint:hover{background:#3c3c3c}
+.tool-control{position:relative;flex:none}
+.tool-toggle{position:relative;color:#a1a1a1}
+.tool-toggle:hover,.tool-toggle[aria-expanded="true"]{background:#424242;color:#eee}
+.tool-toggle.active{color:#bed7ff;background:#394352}
+.tool-indicator{position:absolute;right:1px;top:0;width:7px;height:7px;border-radius:50%;background:#a9c7f5;box-shadow:0 0 0 2px #303030}
+.tool-toggle:disabled{opacity:.55;cursor:default}
+.tool-menu{position:absolute;z-index:31;bottom:calc(100% + 12px);left:0;min-width:192px;width:max-content;padding:5px;border:1px solid #505050;border-radius:12px;background:#303030;box-shadow:0 6px 20px #0005}
+.tool-menu[hidden],.tool-option small[hidden]{display:none}
+.tool-option{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:7px 9px;border-radius:7px;color:#eee;font:13px system-ui;cursor:pointer}
+.tool-option:has(input:enabled):hover,.tool-option:focus-within{background:#424242}
+.tool-option:has(input:disabled){color:#a1a1a1;cursor:default}
+.tool-option small{display:block;color:#a1a1a1;font-size:11px;margin-top:2px}
+.tool-option input{appearance:none;flex:none;position:relative;width:27px;height:16px;margin:0;border-radius:999px;background:#565656;cursor:inherit}
+.tool-option input::before{content:"";position:absolute;top:3px;left:3px;width:10px;height:10px;border-radius:50%;background:#ddd}
+.tool-option input:checked{background:#476a9d}
+.tool-option input:checked::before{transform:translateX(11px);background:#e1edff}
+.tool-option input:focus-visible{outline:2px solid #a9c7f5;outline-offset:3px}
 
-/* Persistent, removable image-tool permission inside the composer. */
-.image-tool-chip{display:inline-flex;flex-shrink:0;align-items:center;gap:5px;order:-1;padding:3px 4px 3px 9px;border-radius:999px;background:#384252;color:#c3d8ff;font-size:13px;line-height:22px;white-space:nowrap}
-.image-tool-chip[hidden]{display:none}
-.image-tool-chip button{display:grid;place-items:center;width:21px;height:21px;padding:0;border:0;border-radius:50%;background:transparent;color:inherit;font:18px/1 system-ui;cursor:pointer}
-.image-tool-chip button:hover{background:#ffffff20}
-.image-tool-chip button:disabled{opacity:.5;cursor:default}
+.web-step{font-size:13px;color:#bcbcbc;margin:6px 0}
+.web-step summary{cursor:pointer}
+.web-step pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0 10px;max-height:240px;overflow:auto;font:inherit;user-select:text}
 
 .quantru-panel > #image-settings-open{flex-shrink:0}
 

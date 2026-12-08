@@ -1,35 +1,40 @@
-"""Model-facing definitions for the tool selected in the chat."""
+"""Model-facing definitions for tools selected in the chat."""
 from dataclasses import dataclass
 from threading import Lock
 
-from . import image_generation, shell_tool
+from . import shell_tool
 
 SHELL_TOOLS = [
     shell_tool.TOOL, shell_tool.GALLERY_RESULTS_TOOL,
     shell_tool.VIEW_TOOL, shell_tool.GALLERY_TOOL,
 ]
+SHELL_INSTRUCTION = '\n'.join((shell_tool.INSTRUCTION,shell_tool.GALLERY_RESULTS_INSTRUCTION,
+                               'If the model supports images, '+shell_tool.VIEW_INSTRUCTION))
 _mode_lock = Lock()
 _active_modes = {}
+ORDER = ('web', 'image', 'shell', 'pencil')
 _deactivation_notices = {
+    'web': 'A ferramenta Web foi desativada.',
     'image': '@image foi desativada.',
     'shell': '@shell foi desativada.',
     'pencil': 'O lápis foi desativado.',
 }
 
 
-def deactivation_notice(chat, mode):
+def selection(chat, entries):
     with _mode_lock:
-        previous = _active_modes.get(chat)
-    return _deactivation_notices.get(previous) if previous != mode else None
+        previous = _active_modes.get(chat, ())
+    return ToolSelection(tuple(entries.get(mode) or ToolPrompt(notice=_deactivation_notices[mode])
+                               for mode in ORDER if mode in entries or mode in previous))
 
 
-def record_delivered_mode(chat, mode):
+def record_delivered_mode(chat, modes):
     with _mode_lock:
         _active_modes.pop(chat, None)
-        if mode is not None:
+        if modes:
             if len(_active_modes) == 32:
                 del _active_modes[next(iter(_active_modes))]
-            _active_modes[chat] = mode
+            _active_modes[chat] = modes
 
 
 def request_instructions(*parts):
@@ -50,14 +55,19 @@ class ToolPrompt:
         return request_instructions(self.notice, *active)
 
 
-def turn_context(allow_shell, allow_image):
-    if allow_shell:
-        return '\n'.join((
-            shell_tool.INSTRUCTION, shell_tool.GALLERY_RESULTS_INSTRUCTION,
-            'If the model supports images, '+shell_tool.VIEW_INSTRUCTION,
-        ))
-    if allow_image:
-        return image_generation.INSTRUCTION
+@dataclass(frozen=True)
+class ToolSelection:
+    entries: tuple[ToolPrompt, ...]
+
+    @property
+    def modes(self):
+        return tuple(entry.mode for entry in self.entries if entry.mode)
+
+    def without_notices(self):
+        return ToolSelection(tuple(entry for entry in self.entries if entry.mode))
+
+    def legacy(self, has_tools):
+        return request_instructions(*(entry.legacy(has_tools) for entry in self.entries))
 
 
 def append_context(content, text):

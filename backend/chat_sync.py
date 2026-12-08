@@ -57,12 +57,23 @@ def event(chat,chunk,*,commit=True):
         if chunk.get('code_search'):
             step(entry,'code_search',**chunk['code_search'])
             changed=True
+        if chunk.get('web_result'):
+            step(entry,'web_result',**chunk['web_result'])
+            changed=True
+        if 'web_status' in chunk:entry['status']=chunk['web_status']
         if chunk.get('generation_stats'):entry['generation_stats']=chunk['generation_stats']
-        if chunk.get('image_status'):entry['status']=chunk['image_status']
+        if 'image_status' in chunk:entry['status']=chunk['image_status']
+        if chunk.get('image_pending'):
+            step(entry,'image_pending',index=chunk['image_pending'])
+            changed=True
         if chunk.get('image_generated'):
             entry['generated_image']=True
             entry['answer']+=('\n\n' if entry['answer'] else '')+'[Generated image: '+(chunk.get('image_prompt') or '')+']'
-            step(entry,'generated_image');changed=True
+            index=chunk.get('image_index',1)
+            pending=next((item for item in entry['timeline'] if item['kind']=='image_pending' and item['index']==index),None)
+            if pending:pending['kind']='generated_image'
+            else:step(entry,'generated_image',index=index)
+            changed=True
         error=chunk.get('shell_error') or chunk.get('image_error') or chunk.get('error')
         if error:
             entry['failed']=True
@@ -94,6 +105,8 @@ def event(chat,chunk,*,commit=True):
 
 def final_timeline(entry,state):
     result=copy.deepcopy(entry.get('timeline',[]))
+    for item in result:
+        if item['kind']=='image_pending':item['kind']='generated_image'
     for draft in entry.get('shell_drafts',{}).values():
         id=max((t['id'] for t in result),default=0)+1
         position=next((i for i,t in enumerate(result) if t['kind']=='error'),len(result))

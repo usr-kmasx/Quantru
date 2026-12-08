@@ -4,6 +4,8 @@ from gi.repository import Gio, GLib
 ITEM='/StatusNotifierItem'
 MENU='/MenuBar'
 WATCHER='org.kde.StatusNotifierWatcher'
+UNLOAD_ITEM=4
+MENU_ITEMS=(1,2,UNLOAD_ITEM,3)
 ITEM_XML="""<node><interface name="org.kde.StatusNotifierItem">
 <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
 <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
@@ -40,6 +42,7 @@ class Tray:
         self.icon=icon
         self.revision=1
         self.server_state="stopped"
+        self.model_state=None
         self.window_visible=bool(app.window and app.window.get_visible())
         self.available=False
         self.bus=Gio.bus_get_sync(Gio.BusType.SESSION,None)
@@ -77,18 +80,21 @@ class Tray:
         inv.return_value(V('()',()))
     def props(self,item):
         if item==0:return {'children-display':V('s','submenu')}
-        labels={1:'Hide Quantru' if self.window_visible else 'Show Quantru',2:{'running':'Stop server','stopped':'Start server','starting':'Starting server…','stopping':'Stopping server…'}[self.server_state],3:'Quit Quantru'}
+        labels={1:'Hide Quantru' if self.window_visible else 'Show Quantru',2:{'running':'Stop server','stopped':'Start server','starting':'Starting server…','stopping':'Stopping server…'}[self.server_state],3:'Quit Quantru',
+                UNLOAD_ITEM:'Unloading model…' if self.model_state=='unloading' else 'Unload model'}
         if item not in labels:return {}
-        return {'label':V('s',labels[item]),'enabled':V('b',item!=2 or self.server_state in ('running','stopped')),'visible':V('b',True)}
+        enabled=(self.server_state=='running' and self.model_state=='ok') if item==UNLOAD_ITEM else item!=2 or self.server_state in ('running','stopped')
+        return {'label':V('s',labels[item]),'enabled':V('b',enabled),'visible':V('b',True)}
     def layout(self,item,depth,names):
         props=self.props(item)
         if names:props={k:v for k,v in props.items() if k in names}
-        children=[V('(ia{sv}av)',self.layout(i,0,names)) for i in (1,2,3)] if item==0 and depth!=0 else []
+        children=[V('(ia{sv}av)',self.layout(i,0,names)) for i in MENU_ITEMS] if item==0 and depth!=0 else []
         return (item,props,children)
     def click(self,item,event):
         if event=='clicked':
-            action={1:self.app.tray_toggle_window,2:self.app.tray_toggle_server,3:self.app.tray_quit}.get(item)
-            if item==2 and self.server_state not in ("running","stopped"):return
+            action={1:self.app.tray_toggle_window,2:self.app.tray_toggle_server,3:self.app.tray_quit,
+                    UNLOAD_ITEM:self.app.tray_unload_model}.get(item)
+            if action and not self.props(item)['enabled'].get_boolean():return
             if action:GLib.idle_add(action)
     def menu_method(self,bus,sender,path,interface,method,args,inv):
         try:
@@ -97,7 +103,8 @@ class Tray:
                 value=V('(u(ia{sv}av))',(self.revision,self.layout(*a)))
             elif method=='GetGroupProperties':
                 ids,names=a
-                value=V('(a(ia{sv}))',([(i,{k:v for k,v in self.props(i).items() if not names or k in names}) for i in (ids or [0,1,2,3]) if i in (0,1,2,3)],))
+                valid=(0,*MENU_ITEMS)
+                value=V('(a(ia{sv}))',([(i,{k:v for k,v in self.props(i).items() if not names or k in names}) for i in (ids or valid) if i in valid],))
             elif method=='GetProperty':
                 value=V('(v)',(self.props(a[0])[a[1]],))
             elif method=='Event':
@@ -131,6 +138,11 @@ class Tray:
         if self.server_state==state:return
         self.server_state=state
         self.update_item(2)
+        self.update_item(UNLOAD_ITEM)
+    def set_model_state(self,state):
+        if self.model_state==state:return
+        self.model_state=state
+        self.update_item(UNLOAD_ITEM)
     def set_running(self,running):
         self.set_server_state('running' if running else 'stopped')
     def close(self):

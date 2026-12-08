@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 from contextlib import contextmanager
-from dataclasses import replace
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import hashlib, os, http.client
 import json, urllib.request, urllib.error, threading, signal, time, uuid
-from backend import engine, llama_client, llama_continuation, llama_options, llama_profiles, settings, voice_capture, chat_history, chat_tools, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery, html_edit
+from backend import engine, llama_client, llama_continuation, llama_options, llama_profiles, settings, voice_capture, chat_history, chat_tools, context_memory, image_generation, image_settings, reasoning, shell_tool, mobile_access, chat_sync, engine_updates, token_stats, gallery, html_edit, exa
 from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parent / 'web'
@@ -43,23 +42,32 @@ def stop_engine(p):
     finally:
         llama_continuation.release(p)
 
-def unload_if_idle():
+def unload_model(*, after_inactivity=False):
     global process, sleeping, loading
     with state_lock:
-        if (loading or active_requests or image_busy or voice_capture.session
-                or process is None or process.poll() is not None
-                or time.monotonic()-last_activity < IDLE_TIMEOUT):
-            return False
+        if loading or active_requests or image_busy or voice_capture.session or shell_tool.sessions:
+            return 'busy'
+        if process is None or process.poll() is not None:
+            return 'sleeping'
+        if after_inactivity and time.monotonic()-last_activity < IDLE_TIMEOUT:
+            return 'loaded'
         loading = True
-        try:
-            stop_engine(process)
+        child=process
+    try:
+        stop_engine(child)
+        with state_lock:
             process = None
             engine.clear_active()
             sleeping = True
-            print('Chat model unloaded after inactivity.', flush=True)
-            return True
-        finally:
+        return 'unloaded'
+    finally:
+        with state_lock:
             loading = False
+
+def unload_if_idle():
+    unloaded=unload_model(after_inactivity=True)=='unloaded'
+    if unloaded:print('Chat model unloaded after inactivity.', flush=True)
+    return unloaded
 
 def idle_loop():
     while True:
@@ -302,6 +310,19 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         global active_requests, image_busy, process, loading, sleeping, last_activity, first_wake
         if not self.request_allowed():return
+        if self.path=='/api/model/unload':
+            if not self.local_shell_request():return self.json_response(403,{'error':'Desktop authorization required.'})
+            try:
+                n=int(self.headers.get('Content-Length','0'))
+                if not 0<n<=1024:raise ValueError('Invalid unload request.')
+                self.rfile.read(n)
+                status=unload_model()
+            except ValueError as error:return self.json_response(400,{'error':str(error)})
+            except (OSError,RuntimeError) as error:
+                print('Manual unload failed:',error,flush=True)
+                return self.json_response(500,{'error':'Could not unload the chat model.'})
+            if status=='busy':return self.json_response(409,{'error':'Wait until the current request or model loading finishes.'})
+            return self.json_response(200,{'status':status})
         if self.path in ('/api/mobile/pair','/api/mobile/revoke'):
             if not self.local_shell_request():return self.json_response(403,{'error':'Desktop authorization required.'})
             # Drain the JSON body before closing the request.
@@ -415,9 +436,9 @@ class Handler(SimpleHTTPRequestHandler):
             request=llama_client.endpoint(engine.connection()).open('/v1/chat/completions',payload,timeout=timeout)
         with request as response:
             if first_round:
-                chat_tools.record_delivered_mode(self.live_chat,prompt.mode)
+                chat_tools.record_delivered_mode(self.live_chat,prompt.modes)
                 self.tool_mode_pending=False
-                self.tool_prompt=replace(prompt,notice=None)
+                self.tool_prompt=prompt.without_notices()
             yield response
 
     def context_counter(self,kwargs):
@@ -441,6 +462,8 @@ class Handler(SimpleHTTPRequestHandler):
                 live_chat=archive['chat']
                 self.live_chat=live_chat
             html_source,html_repair,html_version=chat_history.html_edit_job(live_chat,archive['seq']) if live_chat else (None,None,None)
+            modes=payload.pop('tool_modes',None)
+            explicit_modes=modes is not None
             image_permission=payload.pop('image_tool',None)
             effort=payload.pop('reasoning_level',None)
             client_revision=payload.pop('model_revision',None)
@@ -451,18 +474,22 @@ class Handler(SimpleHTTPRequestHandler):
             if not self.is_desktop():
                 if archive is None:raise ValueError('Archived chat required.')
                 payload={k:v for k,v in payload.items() if k=='stream'}
-            if html_source is not None:
-                allow_shell=False
-                image_permission=False
             if type(allow_shell) is not bool:raise ValueError('Invalid shell permission.')
             if image_permission is not None and type(image_permission) is not bool:
                 raise ValueError('Invalid image tool permission.')
-            allow_image=archive is not None and (image_permission if image_permission is not None else image_generation.enabled(chat_history.user_text(archive['chat'],archive['seq'])))
+            if modes is not None and (not isinstance(modes,list) or len(modes)>len(chat_tools.ORDER)
+                    or any(mode not in chat_tools.ORDER for mode in modes) or len(set(modes))!=len(modes)):
+                raise ValueError('Invalid chat tools selection.')
+            if modes is None:
+                modes=[mode for mode,enabled in (('image',image_permission),('shell',allow_shell)) if enabled]
+            if modes and live_chat is None:raise ValueError('Chat tools require a saved conversation.')
+            allow_web,allow_image,allow_shell=(mode in modes for mode in ('web','image','shell'))
+            if 'pencil' in modes and html_source is None:
+                raise ValueError('Select an HTML block using its pencil button.')
             if allow_shell:
                 if archive is None or not self.shell_request_allowed():
                     chat_sync.event(live_chat,{'error':'Local shell authorization required.'})
                     return self.json_response(403,{'error':{'message':'Local shell authorization required.'}})
-                if allow_image:raise ValueError('Enable only one tool at a time.')
                 with state_lock:
                     if active_requests!=1:raise ValueError('Wait until other requests finish.')
                     session=shell_tool.register(requested_id)
@@ -493,41 +520,48 @@ class Handler(SimpleHTTPRequestHandler):
                     diagnostics.extend(chat_history.html_runtime_errors(live_chat,html_version))
                     if diagnostics:
                         html_target.update(html_edit.diagnostic_context(html_source,diagnostics))
-            activation=details=temporary=None
-            tools=None
+            entries={}
+            tools=[]
             catalog=None
             read_only=False
             if archive is not None:
-                mode=None
+                if allow_web:
+                    entries['web']=chat_tools.ToolPrompt('web',exa.INSTRUCTION,catalog=exa.TOOLS)
+                if allow_image:
+                    catalog=image_generation.reference_catalog(archive['chat'],archive['seq'])
+                    details=image_generation.reference_instruction(catalog,archive['seq'])
+                    entries['image']=chat_tools.ToolPrompt('image',image_generation.INSTRUCTION,details,
+                                                           catalog=[image_generation.TOOL])
+                if allow_shell:
+                    entries['shell']=chat_tools.ToolPrompt('shell',chat_tools.SHELL_INSTRUCTION,
+                                                           catalog=chat_tools.SHELL_TOOLS)
                 if html_target is not None:
-                    mode='pencil'
                     original_request=html_repair['request'] if html_repair else chat_history.user_text(live_chat,archive['seq'])
                     read_only=(html_repair is None and html_edit.explicit_read_request(original_request)
                                and not html_edit.explicit_edit_request(original_request))
-                    tools=[html_edit.SEARCH_TOOL,html_edit.READ_TOOL] if read_only else html_edit.TOOLS
-                    activation=html_edit.INSTRUCTION
-                    temporary=html_edit.READ_INSTRUCTION if read_only else None
                     details='Selected HTML version: '+json.dumps(html_target,ensure_ascii=False)
-                elif allow_shell or allow_image:
-                    mode='shell' if allow_shell else 'image'
-                    if not context_memory.Engine(engine.connection()).supports_tools():
-                        raise ValueError('The loaded chat template does not support native tool calls.')
-                    if allow_image:
-                        catalog=image_generation.reference_catalog(archive['chat'],archive['seq'])
-                        details=image_generation.reference_instruction(catalog,archive['seq'])
-                    tools=chat_tools.SHELL_TOOLS if allow_shell else [image_generation.TOOL]
-                    activation=chat_tools.turn_context(allow_shell,allow_image)
+                    entries['pencil']=chat_tools.ToolPrompt('pencil',html_edit.INSTRUCTION,details,
+                        temporary=html_edit.READ_INSTRUCTION if read_only else None,catalog=html_edit.TOOLS)
+                if entries and not context_memory.Engine(engine.connection()).supports_tools():
+                    raise ValueError('The loaded chat template does not support native tool calls.')
                 self.tool_mode_pending=live_chat is not None
-                notice=chat_tools.deactivation_notice(live_chat,mode) if live_chat else None
-                self.tool_prompt=chat_tools.ToolPrompt(mode,activation,details,notice,temporary,
-                                                       html_edit.TOOLS if mode=='pencil' else tools)
+                self.tool_prompt=chat_tools.selection(live_chat,entries)
+                for entry in self.tool_prompt.entries:
+                    if entry.mode=='pencil' and read_only:
+                        tools.extend((html_edit.SEARCH_TOOL,html_edit.READ_TOOL))
+                    elif entry.mode:
+                        tools.extend(entry.catalog)
                 payload['messages']=context_memory.build(archive['chat'],archive['seq'],current_config,engine.connection(),kwargs,
                     allow_image_reference=allow_image,html_target=html_target,tools=tools,
                     conversation=self.model_conversation(),tool_prompt=self.tool_prompt)
                 self.conversation_turn=(archive['seq'],owner,payload['messages'])
             if payload.get('stream'):payload['timings_per_token']=True
+            if allow_web or len(entries)>1 or (allow_image and explicit_modes):
+                return self.tool_chat(payload,archive,owner,html_source,html_version,html_repair,
+                                           original_request if html_target else '',current_config['context'],read_only,
+                                           tools=tools,config=current_config,shell_session=session,image_catalog=catalog)
             if html_source is not None:
-                return self.html_edit_chat(payload,archive,owner,html_source,html_version,html_repair,original_request,
+                return self.tool_chat(payload,archive,owner,html_source,html_version,html_repair,original_request,
                                            current_config['context'],read_only)
             if allow_shell:
                 return self.shell_chat(payload,archive,current_config,session)
@@ -605,14 +639,26 @@ class Handler(SimpleHTTPRequestHandler):
                         state='error' if entry['failed'] else 'complete' if entry['done'] else 'stopped'
                         chat_history.mutate('finish',{'chat':live_chat,'seq':entry['seq'],'generation_id':owner,
                             'answer':entry['answer'],'thinking':entry['thinking'],'status':state,'generation_stats':entry.get('generation_stats'),
-                            'html_failure':getattr(self,'html_failure',None),'html_change':getattr(self,'html_change',None)},authoritative=True)
+                            'html_failure':getattr(self,'html_failure',None),'html_change':getattr(self,'html_change',None),
+                            'tool_context':getattr(self,'tool_context',None)},authoritative=True)
                 except (ValueError,OSError) as e:print('Sync finish:',e,flush=True)
                 finally:chat_sync.finish(live_chat,owner)
 
-    def html_edit_chat(self,payload,archive,owner,source,version,repair,original_request,context,read_only=False):
+    def tool_chat(self,payload,archive,owner,source,version,repair,original_request,context,read_only=False,
+                       *,tools=None,config=None,shell_session=None,image_catalog=None):
         live_chat=self.live_chat
-        tools=[html_edit.SEARCH_TOOL,html_edit.READ_TOOL] if read_only else html_edit.TOOLS
+        combined=tools is not None
+        if tools is None:
+            tools=[html_edit.SEARCH_TOOL,html_edit.READ_TOOL] if read_only else html_edit.TOOLS
         counter=self.context_counter(payload.get('chat_template_kwargs'))
+        vision=counter.has_vision() if combined else False
+        web_client=exa.Client() if any(t['function']['name'] in exa.NAMES for t in tools) else None
+        shell_names={tool['function']['name'] for tool in chat_tools.SHELL_TOOLS} if shell_session else set()
+        shell_index=0
+        pending_views={}
+        pending_images=[]
+        image_index=0
+        final_answer=''
         base=[dict(message) for message in payload['messages']]
         exchanges=[]
         changes_in_turn=[]
@@ -639,8 +685,17 @@ class Handler(SimpleHTTPRequestHandler):
             return ('data: '+json.dumps(chunk,ensure_ascii=False)+'\n\n').encode()
 
         def send(chunk):
+            if shell_session:shell_session.check()
             self.wfile.write(event_bytes(chunk))
             self.wfile.flush()
+
+        def send_event(**extra):
+            send(extra)
+
+        def publish_images():
+            for index,prompt in pending_images:
+                send({'image_generated':True,'image_index':index,'image_prompt':prompt,'image_status':''})
+            pending_images.clear()
 
         def complete():
             self.wfile.write(b'data: [DONE]\n\n')
@@ -648,6 +703,9 @@ class Handler(SimpleHTTPRequestHandler):
             chat_sync.event(live_chat,'[DONE]')
 
         def report_failure(message):
+            if source is None:
+                send({'error':{'message':message}})
+                return
             self.html_failure=failure
             send({'error':{'message':message},'html_edit_error':True,'html_repair_available':failure is not None})
 
@@ -659,11 +717,13 @@ class Handler(SimpleHTTPRequestHandler):
             while True:
                 round_number+=1
                 round_tools=[required_tool] if required_tool is not None else tools
-                round_choice='required' if required_tool is not None else 'none' if answer_after_read else 'auto'
+                if answer_after_read and combined and required_tool is None:
+                    round_tools=[tool for tool in tools if tool['function']['name'] not in (html_edit.READ_NAME,html_edit.SEARCH_NAME)]
+                round_choice='required' if required_tool is not None else 'none' if answer_after_read and (not combined or not round_tools) else 'auto'
                 required_tool=None
                 while True:
                     messages=base+context_memory.flatten(exchanges)
-                    if compacted:
+                    if compacted and current_id is not None:
                         # The initial request names the original version. Keep
                         # the current ID available if an old result was dropped.
                         latest=dict(base[-1])
@@ -678,16 +738,23 @@ class Handler(SimpleHTTPRequestHandler):
                     if len(exchanges)>1:
                         exchanges.pop(0)
                         compacted=True
+                    elif combined and self.shrink_visual_result(exchanges):
+                        continue
                     else:
                         raise ValueError('The latest tool exchange exceeds the model context. Try a smaller excerpt or edit.')
                 limit=payload.get('max_tokens',-1)
                 output_limit=min(context-input_tokens,limit) if isinstance(limit,int) and limit>0 else context-input_tokens
                 request=dict(payload,messages=messages,tools=round_tools,tool_choice=round_choice,stream=True,
                              max_tokens=output_limit,timings_per_token=True)
+                if pending_views:self.finish_shell_views(pending_views,archive,send_event)
+                drafts={}
                 stats.next_round()
-                assistant=self.html_tool_round(request,stats,send,show_text=not expected_edit or bool(changes_in_turn))
+                assistant=self.read_tool_round(request,stats,send,show_text=not expected_edit or bool(changes_in_turn),
+                    on_visible=publish_images if pending_images else None,drafts=drafts if shell_session else None)
+                publish_images()
                 calls=assistant.get('tool_calls',[])
                 if not calls:
+                    final_answer=assistant['content']
                     if expected_edit and not changes_in_turn:
                         if not read_succeeded and not recover_read_used:
                             required_tool=html_edit.READ_TOOL
@@ -709,10 +776,40 @@ class Handler(SimpleHTTPRequestHandler):
                     return
                 send({}) # Observe a disconnected client even during tool-only rounds.
                 exchange=[assistant]
+                allowed={tool['function']['name'] for tool in round_tools} if round_choice!='none' else set()
                 for call_number,call in enumerate(calls,1):
                     function=call['function']
+                    name=function['name']
                     try:
                         args=json.loads(function['arguments'])
+                        if name not in allowed:
+                            raise ValueError('This tool is unavailable for this request.')
+                        if name in exa.NAMES:
+                            result=self.run_web_tool(web_client,name,args,context//len(calls),send)
+                            exchange.append({'role':'tool','tool_call_id':call['id'],'content':json.dumps(result,ensure_ascii=False)})
+                            continue
+                        if name in shell_names:
+                            shell_index+=1
+                            exchange.append(self.execute_shell_call(name,call['id'],args,drafts.get(call['id']),shell_index,
+                                shell_session,archive,payload,config,stats,counter,vision,pending_views,send_event))
+                            continue
+                        if name=='generate_image':
+                            index=image_index+1
+                            png=self.generate_combined_image(config,archive,args,image_catalog,index,send)
+                            image_index=index
+                            image_id,reference=image_generation.generated_reference(archive['seq'],index)
+                            image_catalog[image_id]=reference
+                            pending_images.append((index,args['prompt']))
+                            send({'image_pending':index})
+                            try:result=image_generation.inspection_content(png) if vision else 'Image generation completed successfully.'
+                            except (ValueError,OSError):result='Image generation completed successfully. The preview is unavailable.'
+                            marker='\nReference ID: '+image_id
+                            if isinstance(result,list):result[0]['text']+=marker
+                            else:result+=marker
+                            exchange.append({'role':'tool','tool_call_id':call['id'],'content':result})
+                            if not vision:publish_images()
+                            counter=self.context_counter(payload.get('chat_template_kwargs'))
+                            continue
                         if read_only:
                             call_key=(function['name'],json.dumps(args,sort_keys=True))
                             if call_key in read_calls:
@@ -767,23 +864,33 @@ class Handler(SimpleHTTPRequestHandler):
                         else:
                             raise ValueError('Tool unavailable.')
                     except (ValueError,TypeError) as error:
-                        result={'status':'error','version':current_id,'message':str(error)}
+                        result={'status':'error','message':str(error)}
+                        if current_id is not None:result['version']=current_id
                     exchange.append({'role':'tool','tool_call_id':call['id'],'content':json.dumps(result,ensure_ascii=False)})
                 exchanges.append(exchange)
         except (BrokenPipeError,ConnectionResetError,InterruptedError):
-            pass
+            if shell_session:shell_session.stop()
         except (OSError,ValueError,RuntimeError,AttributeError,IndexError,KeyError,TypeError,http.client.HTTPException) as error:
             if isinstance(error,urllib.error.HTTPError):
                 error.close()
-                message='The model rejected the HTML edit. Check tool support and context length.'
+                message='The model rejected the tool request. Check tool support and context length.'
             else:
-                message=str(error) if isinstance(error,(ValueError,RuntimeError)) else 'The HTML edit stream could not be completed.'
+                message=str(error) if isinstance(error,(ValueError,RuntimeError)) else 'The tool response could not be completed.'
             if changes_in_turn and failure is None:
                 send({'choices':[{'delta':{'content':'The HTML passed validation. The model could not finish its reply.'}}]})
                 complete()
             else:report_failure(message)
+        finally:
+            if combined and exchanges:
+                self.remember_tool_exchanges(archive,owner,exchanges,final_answer)
+            if pending_images:
+                try:publish_images()
+                except (OSError,InterruptedError):pass
+            for step in pending_views:
+                chat_history.finish_shell(live_chat,archive['seq'],step,'',None,
+                                          'stopped' if shell_session.cancelled.is_set() else 'error')
 
-    def html_tool_round(self,request,stats,send,*,show_text=True):
+    def read_tool_round(self,request,stats,send,*,show_text=True,on_visible=None,drafts=None):
         calls={}
         text=[]
         thought=[]
@@ -799,7 +906,7 @@ class Handler(SimpleHTTPRequestHandler):
                     break
                 if not raw:continue
                 chunk=json.loads(raw)
-                if chunk.get('error'):raise RuntimeError('The model could not continue the HTML edit.')
+                if chunk.get('error'):raise RuntimeError('The model could not continue the tool response.')
                 metrics=stats.update(chunk)
                 if metrics:send({'generation_stats':metrics})
                 choices=chunk.get('choices') or []
@@ -808,6 +915,9 @@ class Handler(SimpleHTTPRequestHandler):
                 delta=choice.get('delta') or {}
                 visible={key:delta[key] for key in ('content','reasoning_content') if isinstance(delta.get(key),str) and delta[key]}
                 if visible:
+                    if on_visible:
+                        on_visible()
+                        on_visible=None
                     text.append(visible.get('content',''))
                     thought.append(visible.get('reasoning_content',''))
                     if show_text:
@@ -824,9 +934,15 @@ class Handler(SimpleHTTPRequestHandler):
                     if argument_size>4*html_edit.MAX_HTML_BYTES:
                         raise ValueError('The model sent too many arguments for this HTML edit.')
                     fn['arguments'].append(args)
+                    if drafts is not None and fn['name']=='run_shell':
+                        preview=shell_tool.command_preview(''.join(fn['arguments']))
+                        if preview is not None and preview!=fn.get('preview'):
+                            fn['preview']=preview
+                            draft=fn.setdefault('draft',uuid.uuid4().hex)
+                            send({'shell_event':{'type':'writing','draft_id':draft,'command':preview}})
                 finish=choice.get('finish_reason') or finish
         if not done or not finish or (finish=='tool_calls')!=bool(calls):
-            raise RuntimeError('The model ended before the HTML edit response was complete.')
+            raise RuntimeError('The model ended before the tool response was complete.')
         assistant={'role':'assistant','content':''.join(text)}
         if thought:assistant['reasoning_content']=''.join(thought)
         if calls:
@@ -835,7 +951,94 @@ class Handler(SimpleHTTPRequestHandler):
                  'function':{'name':fn['name'],'arguments':''.join(fn['arguments'])}}
                 for _,fn in sorted(calls.items())
             ]
+            if drafts is not None:
+                for call,(_,fn) in zip(assistant['tool_calls'],sorted(calls.items())):
+                    if 'draft' in fn:drafts[call['id']]=fn['draft']
         return assistant
+
+    def run_web_tool(self,client,name,args,context,send):
+        search=name=='web_search_exa'
+        description='Web search' if search else 'Read web page'
+        subject=args.get('query' if search else 'urls') if isinstance(args,dict) else None
+        if isinstance(subject,list):subject=' · '.join(value for value in subject if isinstance(value,str))
+        if not isinstance(subject,str):subject=''
+        send({'web_status':'Searching the web…' if search else 'Reading web pages…'})
+        try:
+            text=client.call(name,args,min(4200,max(500,context//2)))
+            result={'status':'ok','evidence':text}
+        except (ValueError,KeyError,TypeError,http.client.HTTPException) as error:
+            text=str(error) if isinstance(error,ValueError) else 'Could not read Exa’s response.'
+            result={'status':'error','message':text}
+        send({'web_status':'','web_result':{'label':description,'subject':subject[:250],
+                                            'text':text,'status':result['status']}})
+        return result
+
+    def remember_tool_exchanges(self,archive,owner,exchanges,answer):
+        messages=context_memory.flatten(exchanges)
+        saved=[]
+        for message in messages:
+            content=message['content']
+            if isinstance(content,list):
+                content='\n'.join(part['text'] for part in content if part['type']=='text')
+                content+='\n[The image was shown on this earlier tool call.]'
+            saved.append({**message,'content':content})
+        self.tool_context=json.dumps({'messages':saved,'answer':answer},ensure_ascii=False)
+        try:conversation=self.model_conversation()
+        except (OSError,ValueError):return
+        if conversation is not None:
+            conversation.tool_exchanges=(archive['seq'],owner,messages)
+
+    @staticmethod
+    def shrink_visual_result(exchanges):
+        for exchange in exchanges:
+            for message in exchange:
+                if message['role']=='tool' and isinstance(message['content'],list):
+                    message['content']='The image preview exceeds the remaining model context.'
+                    return True
+        return False
+
+    def finish_shell_views(self,pending,archive,send_event):
+        for step,(message,reference) in list(pending.items()):
+            content=message['content']
+            success=isinstance(content,list)
+            if success:error=''
+            else:
+                try:error=json.loads(content).get('error','Image preview unavailable.')
+                except ValueError:error=content
+            state='complete' if success else 'error'
+            chat_history.finish_shell(archive['chat'],archive['seq'],step,error,None,state,reference.get('digest') if success else None)
+            pending.pop(step)
+            if error:send_event(shell_event={'type':'output','idx':step,'text':error})
+            send_event(shell_event={'type':'end','idx':step,'status':state,'exit_code':None})
+
+    def generate_combined_image(self,config,archive,args,catalog,index,send):
+        global process,image_busy
+        if not isinstance(args,dict) or not isinstance(args.get('prompt'),str) or not args['prompt'].strip():
+            raise ValueError('Provide a prompt for the image.')
+        if not image_generation.available():raise ValueError('Image backend unavailable.')
+        references=image_generation.read_references(archive['chat'],args.get('reference_ids',[]),catalog)
+        with state_lock:
+            if active_requests!=1 or image_busy or voice_capture.session:
+                raise ValueError('Wait until other requests finish before generating an image.')
+            image_busy=True
+        def status(text):
+            send({'image_status':text})
+        try:
+            send({'image_tool_call':True})
+            status('Loading image model…')
+            stop_engine(process)
+            process=None
+            try:
+                png=image_generation.generate(args,status,references)
+                chat_history.store_image(archive['chat'],archive['seq'],png,args['prompt'],index)
+            finally:
+                try:status('Restoring chat model…')
+                except (OSError,InterruptedError):pass
+                # Diffusion and the chat model share GPU memory.
+                process=engine.start(config,check_updates=False)
+            return png
+        finally:
+            with state_lock:image_busy=False
 
     def shell_chat(self,payload,archive,current_config,session):
         import uuid
@@ -880,15 +1083,7 @@ class Handler(SimpleHTTPRequestHandler):
                 plan={**payload,'messages':base+[m for group in rounds for m in group],
                       'tools':tools,'tool_choice':'auto','stream':True}
                 # Finish visual steps only after deciding what fits the next inference.
-                for step,(message,reference) in list(pending_views.items()):
-                    content=message['content']
-                    success=isinstance(content,list)
-                    error='' if success else json.loads(content).get('error','Image unavailable.')
-                    state='complete' if success else 'error'
-                    chat_history.finish_shell(chat,seq,step,error,None,state,reference.get('digest') if success else None)
-                    pending_views.pop(step)
-                    if error:send_event(shell_event={'type':'output','idx':step,'text':error})
-                    send_event(shell_event={'type':'end','idx':step,'status':state,'exit_code':None})
+                self.finish_shell_views(pending_views,archive,send_event)
                 stats.next_round()
                 if idx>last_boundary:
                     send_event(shell_round={'after':idx})
@@ -935,7 +1130,6 @@ class Handler(SimpleHTTPRequestHandler):
                 assistant={'role':'assistant','content':text,'tool_calls':[]}
                 if thought:assistant['reasoning_content']=thought
                 group=[assistant]
-                viewed=0
                 for key in sorted(calls):
                     fn=calls[key]
                     if fn['name'] not in ('run_shell','view_image','view_all_images','read_gallery_results'):raise ValueError('Unexpected shell tool.')
@@ -943,133 +1137,9 @@ class Handler(SimpleHTTPRequestHandler):
                     assistant['tool_calls'].append({'id':id,'type':'function','function':{'name':fn['name'],'arguments':fn['arguments']}})
                     session.check()
                     args=json.loads(fn['arguments'])
-                    if fn['name']=='read_gallery_results':
-                        idx+=1
-                        command=json.dumps(args,ensure_ascii=True)
-                        chat_history.start_shell(chat,seq,idx,command,'',kind='gallery_results')
-                        state='error';output='';result={'status':'error','error':'Gallery lookup failed.'}
-                        try:
-                            send_event(shell_event={'type':'start','idx':idx,'kind':'gallery_results','command':command,'cwd':''})
-                            result=chat_history.read_gallery_results(chat,args)
-                            state='complete'
-                        except (InterruptedError,BrokenPipeError,ConnectionResetError):
-                            state='stopped';raise
-                        except (ValueError,OSError) as e:result={'status':'error','error':str(e)}
-                        finally:
-                            if state!='stopped':output=json.dumps(result,ensure_ascii=True,indent=2)
-                            chat_history.finish_shell(chat,seq,idx,output,None,state)
-                        send_event(shell_event={'type':'output','idx':idx,'text':output})
-                        send_event(shell_event={'type':'end','idx':idx,'status':state,'exit_code':None})
-                        group.append({'role':'tool','tool_call_id':id,'content':json.dumps(result,ensure_ascii=True)})
-                        continue
-                    if fn['name']=='view_all_images':
-                        idx+=1
-                        path=args.get('path','') if isinstance(args,dict) else ''
-                        path=path if isinstance(path,str) else ''
-                        if path and os.path.isabs(path) and '\0' not in path:path=os.path.abspath(path)
-                        chat_history.start_shell(chat,seq,idx,path,'',kind='view_all_images')
-                        state='error'
-                        def notify_gallery(total=None,items=None,notes=None):
-                            session.check()
-                            try:
-                                if total is not None:
-                                    chat_history.set_gallery_total(chat,seq,idx,total)
-                                    send_event(shell_event={'type':'gallery_total','idx':idx,'total':total})
-                                if items:
-                                    chat_history.store_gallery_items(chat,seq,idx,items)
-                                    public=[{k:v for k,v in item.items() if k!='digest'} for item in items]
-                                    send_event(shell_event={'type':'gallery_items','idx':idx,'items':public})
-                                if notes:
-                                    notes=notes+'\n\n'
-                                    chat_history.append_gallery_notes(chat,seq,idx,notes)
-                                    send_event(shell_event={'type':'output','idx':idx,'text':notes})
-                            except (BrokenPipeError,ConnectionResetError):
-                                session.stop();raise InterruptedError('Gallery stopped.')
-                        def infer_gallery(messages,limit):
-                            session.check()
-                            stats.next_round()
-                            internal={**payload,'messages':messages,'stream':True,'max_tokens':limit,
-                                      'chat_template_kwargs':{**(payload.get('chat_template_kwargs') or {}),'enable_thinking':False}}
-                            internal.pop('tools',None);internal.pop('tool_choice',None)
-                            # The worker cannot call any tools. Its visible output is
-                            # tool evidence, not a second assistant speech bubble.
-                            done=False;finish_reason=None;parts=[]
-                            with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',internal,timeout=300) as response:
-                                for line in read_model_stream(response):
-                                    session.check()
-                                    if not line.startswith(b'data:'):continue
-                                    raw=line[5:].strip()
-                                    if raw==b'[DONE]':done=True;break
-                                    chunk=json.loads(raw)
-                                    if chunk.get('error'):raise RuntimeError(str(chunk['error']))
-                                    metrics=stats.update(chunk)
-                                    if metrics:
-                                        try:send_event(generation_stats=metrics)
-                                        except (BrokenPipeError,ConnectionResetError):
-                                            session.stop();raise InterruptedError('Gallery stopped.')
-                                    for choice in (chunk.get('choices') or [])[:1]:
-                                        delta=choice.get('delta') or {}
-                                        if delta.get('tool_calls'):raise RuntimeError('Unexpected tool call from gallery worker.')
-                                        parts.append(delta.get('content') or '')
-                                        finish_reason=choice.get('finish_reason') or finish_reason
-                            if not done or finish_reason!='stop':raise RuntimeError('Visual analysis did not finish; try a smaller batch or larger context.')
-                            return ''.join(parts).strip()
-                        try:
-                            send_event(shell_event={'type':'start','idx':idx,'kind':'view_all_images','command':path,'cwd':''})
-                            if not vision:raise ValueError('The current chat model does not support vision.')
-                            context=stats.context_limit or current_config['context']
-                            goal=chat_history.user_text(chat,seq)
-                            result=gallery.inspect(session,args,goal,counter,context,infer_gallery,notify_gallery,min(1536,max(128,context//6)))
-                            state=result['status']
-                            result['gallery']={'seq':seq,'idx':idx,'directory':path}
-                            result['lookup']='Use read_gallery_results with this seq and idx to resolve any image numbers to exact absolute paths; query in pages of up to 10.'
-                            if state=='complete' and not result['total']:
-                                notify_gallery(notes=result['observations'])
-                        except (InterruptedError,BrokenPipeError,ConnectionResetError):
-                            state='stopped';session.stop();raise InterruptedError('Gallery stopped.')
-                        except Exception as e:
-                            result={'status':'error','error':str(e),'note':'Gallery inspection stopped before completion. Use the displayed counts; do not claim all images were analyzed.'}
-                            notify_gallery(notes=str(e))
-                        finally:
-                            chat_history.finish_gallery(chat,seq,idx,state)
-                        send_event(shell_event={'type':'end','idx':idx,'status':state,'exit_code':None})
-                        group.append({'role':'tool','tool_call_id':id,'content':json.dumps(result,ensure_ascii=True)})
-                        continue
-                    if fn['name']=='view_image':
-                        viewed+=1
-                        idx+=1
-                        path=args.get('path','') if isinstance(args,dict) else ''
-                        path=path if isinstance(path,str) else ''
-                        chat_history.start_shell(chat,seq,idx,path,'',kind='view_image')
-                        reference={}
-                        message={'role':'tool','tool_call_id':id,'content':''}
-                        pending_views[idx]=(message,reference)
-                        send_event(shell_event={'type':'start','idx':idx,'kind':'view_image','command':path,'cwd':''})
-                        if not vision:
-                            content=json.dumps({'status':'error','error':'The current chat model does not support vision.'})
-                        elif viewed>shell_tool.MAX_VIEW_PER_ROUND:
-                            content=json.dumps({'status':'error','error':'At most four image previews per tool round. Inspect fewer images.'})
-                        else:
-                            content=shell_tool.view_image(session,args,reference=reference)
-                        message['content']=content
-                        group.append(message)
-                        continue
-                    command,cwd=shell_tool.arguments(args)
                     idx+=1
-                    chat,seq=archive['chat'],archive['seq']
-                    chat_history.start_shell(chat,seq,idx,command,cwd)
-                    try:
-                        send_event(shell_event={'type':'start','idx':idx,'draft_id':fn['draft_id'],'command':command,'cwd':cwd})
-                    except (InterruptedError,BrokenPipeError,ConnectionResetError):
-                        chat_history.finish_shell(chat,seq,idx,'',None,'stopped')
-                        raise
-                    result=shell_tool.execute(session,command,cwd,
-                        lambda text:send_event(shell_event={'type':'output','idx':idx,'text':text}) if text else send_event(),
-                        lambda output,code,state:chat_history.finish_shell(chat,seq,idx,output,code,state))
-                    send_event(shell_event={'type':'end','idx':idx,'status':result['status'],'exit_code':result['exit_code']})
-                    out=result['output']
-                    if len(out)>4000:out=out[:1000]+'\n[Middle omitted from model context]\n'+out[-3000:]
-                    group.append({'role':'tool','tool_call_id':id,'content':json.dumps({**result,'output':out},ensure_ascii=False)})
+                    group.append(self.execute_shell_call(fn['name'],id,args,fn['draft_id'],idx,session,
+                                 archive,payload,current_config,stats,counter,vision,pending_views,send_event))
                 rounds.append(group)
             chat_sync.event(getattr(self,'live_chat',None),'[DONE]')
             self.wfile.write(b'data: [DONE]\n\n');self.wfile.flush()
@@ -1082,6 +1152,126 @@ class Handler(SimpleHTTPRequestHandler):
         finally:
             for step in pending_views:
                 chat_history.finish_shell(chat,seq,step,'',None,'stopped' if session.cancelled.is_set() else 'error')
+
+    def execute_shell_call(self,name,id,args,draft_id,idx,session,archive,payload,current_config,
+                           stats,counter,vision,pending_views,send_event):
+        chat,seq=archive['chat'],archive['seq']
+        if name=='read_gallery_results':
+            command=json.dumps(args,ensure_ascii=True)
+            chat_history.start_shell(chat,seq,idx,command,'',kind='gallery_results')
+            state='error';output='';result={'status':'error','error':'Gallery lookup failed.'}
+            try:
+                send_event(shell_event={'type':'start','idx':idx,'kind':'gallery_results','command':command,'cwd':''})
+                result=chat_history.read_gallery_results(chat,args)
+                state='complete'
+            except (InterruptedError,BrokenPipeError,ConnectionResetError):
+                state='stopped';raise
+            except (ValueError,OSError) as e:result={'status':'error','error':str(e)}
+            finally:
+                if state!='stopped':output=json.dumps(result,ensure_ascii=True,indent=2)
+                chat_history.finish_shell(chat,seq,idx,output,None,state)
+            send_event(shell_event={'type':'output','idx':idx,'text':output})
+            send_event(shell_event={'type':'end','idx':idx,'status':state,'exit_code':None})
+            return {'role':'tool','tool_call_id':id,'content':json.dumps(result,ensure_ascii=True)}
+        if name=='view_all_images':
+            path=args.get('path','') if isinstance(args,dict) else ''
+            path=path if isinstance(path,str) else ''
+            if path and os.path.isabs(path) and '\0' not in path:path=os.path.abspath(path)
+            chat_history.start_shell(chat,seq,idx,path,'',kind='view_all_images')
+            state='error'
+            def notify_gallery(total=None,items=None,notes=None):
+                session.check()
+                try:
+                    if total is not None:
+                        chat_history.set_gallery_total(chat,seq,idx,total)
+                        send_event(shell_event={'type':'gallery_total','idx':idx,'total':total})
+                    if items:
+                        chat_history.store_gallery_items(chat,seq,idx,items)
+                        public=[{k:v for k,v in item.items() if k!='digest'} for item in items]
+                        send_event(shell_event={'type':'gallery_items','idx':idx,'items':public})
+                    if notes:
+                        notes=notes+'\n\n'
+                        chat_history.append_gallery_notes(chat,seq,idx,notes)
+                        send_event(shell_event={'type':'output','idx':idx,'text':notes})
+                except (BrokenPipeError,ConnectionResetError):
+                    session.stop();raise InterruptedError('Gallery stopped.')
+            def infer_gallery(messages,limit):
+                session.check()
+                stats.next_round()
+                internal={**payload,'messages':messages,'stream':True,'max_tokens':limit,
+                          'chat_template_kwargs':{**(payload.get('chat_template_kwargs') or {}),'enable_thinking':False}}
+                internal.pop('tools',None);internal.pop('tool_choice',None)
+                # The worker cannot call any tools. Its visible output is
+                # tool evidence, not a second assistant speech bubble.
+                done=False;finish_reason=None;parts=[]
+                with llama_client.endpoint(engine.connection()).open('/v1/chat/completions',internal,timeout=300) as response:
+                    for line in read_model_stream(response):
+                        session.check()
+                        if not line.startswith(b'data:'):continue
+                        raw=line[5:].strip()
+                        if raw==b'[DONE]':done=True;break
+                        chunk=json.loads(raw)
+                        if chunk.get('error'):raise RuntimeError(str(chunk['error']))
+                        metrics=stats.update(chunk)
+                        if metrics:
+                            try:send_event(generation_stats=metrics)
+                            except (BrokenPipeError,ConnectionResetError):
+                                session.stop();raise InterruptedError('Gallery stopped.')
+                        for choice in (chunk.get('choices') or [])[:1]:
+                            delta=choice.get('delta') or {}
+                            if delta.get('tool_calls'):raise RuntimeError('Unexpected tool call from gallery worker.')
+                            parts.append(delta.get('content') or '')
+                            finish_reason=choice.get('finish_reason') or finish_reason
+                if not done or finish_reason!='stop':raise RuntimeError('Visual analysis did not finish; try a smaller batch or larger context.')
+                return ''.join(parts).strip()
+            try:
+                send_event(shell_event={'type':'start','idx':idx,'kind':'view_all_images','command':path,'cwd':''})
+                if not vision:raise ValueError('The current chat model does not support vision.')
+                context=stats.context_limit or current_config['context']
+                goal=chat_history.user_text(chat,seq)
+                result=gallery.inspect(session,args,goal,counter,context,infer_gallery,notify_gallery,min(1536,max(128,context//6)))
+                state=result['status']
+                result['gallery']={'seq':seq,'idx':idx,'directory':path}
+                result['lookup']='Use read_gallery_results with this seq and idx to resolve any image numbers to exact absolute paths; query in pages of up to 10.'
+                if state=='complete' and not result['total']:
+                    notify_gallery(notes=result['observations'])
+            except (InterruptedError,BrokenPipeError,ConnectionResetError):
+                state='stopped';session.stop();raise InterruptedError('Gallery stopped.')
+            except Exception as e:
+                result={'status':'error','error':str(e),'note':'Gallery inspection stopped before completion. Use the displayed counts; do not claim all images were analyzed.'}
+                notify_gallery(notes=str(e))
+            finally:
+                chat_history.finish_gallery(chat,seq,idx,state)
+            send_event(shell_event={'type':'end','idx':idx,'status':state,'exit_code':None})
+            return {'role':'tool','tool_call_id':id,'content':json.dumps(result,ensure_ascii=True)}
+        if name=='view_image':
+            path=args.get('path','') if isinstance(args,dict) else ''
+            path=path if isinstance(path,str) else ''
+            chat_history.start_shell(chat,seq,idx,path,'',kind='view_image')
+            reference={}
+            message={'role':'tool','tool_call_id':id,'content':''}
+            pending_views[idx]=(message,reference)
+            send_event(shell_event={'type':'start','idx':idx,'kind':'view_image','command':path,'cwd':''})
+            if not vision:
+                content=json.dumps({'status':'error','error':'The current chat model does not support vision.'})
+            else:
+                content=shell_tool.view_image(session,args,reference=reference)
+            message['content']=content
+            return message
+        command,cwd=shell_tool.arguments(args)
+        chat_history.start_shell(chat,seq,idx,command,cwd)
+        try:
+            send_event(shell_event={'type':'start','idx':idx,'draft_id':draft_id,'command':command,'cwd':cwd})
+        except (InterruptedError,BrokenPipeError,ConnectionResetError):
+            chat_history.finish_shell(chat,seq,idx,'',None,'stopped')
+            raise
+        result=shell_tool.execute(session,command,cwd,
+            lambda text:send_event(shell_event={'type':'output','idx':idx,'text':text}) if text else send_event(),
+            lambda output,code,state:chat_history.finish_shell(chat,seq,idx,output,code,state))
+        send_event(shell_event={'type':'end','idx':idx,'status':result['status'],'exit_code':result['exit_code']})
+        out=result['output']
+        if len(out)>4000:out=out[:1000]+'\n[Middle omitted from model context]\n'+out[-3000:]
+        return {'role':'tool','tool_call_id':id,'content':json.dumps({**result,'output':out},ensure_ascii=False)}
 
     def image_chat(self,payload,archive,current_config,catalog=None):
         global process,image_busy
@@ -1270,7 +1460,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if path.path=='/api/chats/content':
                     return self.json_response(200,{'content':chat_history.content(q['chat'][0],int(q['seq'][0]))})
                 if path.path=='/api/chats/generated-image':
-                    raw=chat_history.generated_image(q['chat'][0],int(q['seq'][0]))
+                    raw=chat_history.generated_image(q['chat'][0],int(q['seq'][0]),int(q.get('index',['1'])[0]))
                     if raw is None:return self.json_response(404,{'error':'Image not found'})
                     self.send_response(200);self.send_header('Content-Type','image/png');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw);return
                 if path.path=='/api/chats/viewed-image':

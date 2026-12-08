@@ -108,6 +108,18 @@
     <button class="icon add" type="button" aria-label="Add attachment" title="Add attachment">
       <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
     </button>
+    <div class="tool-control">
+      <button class="icon tool-toggle" type="button" aria-label="Tools" title="Tools" aria-expanded="false" aria-controls="tool-menu">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h7m4 0h5M4 12h3m4 0h9M4 17h10m4 0h2"/><circle cx="13" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="16" cy="17" r="2"/></svg>
+        <span class="tool-indicator" hidden></span>
+      </button>
+      <div class="tool-menu" id="tool-menu" role="group" aria-label="Chat tools" hidden>
+        <label class="tool-option"><span>Web <small>Exa</small></span><input type="checkbox" role="switch" data-tool="web"></label>
+        <label class="tool-option"><span>Image</span><input type="checkbox" role="switch" data-tool="image"></label>
+        <label class="tool-option"><span>Shell</span><input type="checkbox" role="switch" data-tool="shell"></label>
+        <label class="tool-option"><span>Pencil <small class="pencil-note">Select a code block</small></span><input type="checkbox" role="switch" data-tool="pencil"></label>
+      </div>
+    </div>
     <textarea rows="1" placeholder="Type a message..." aria-label="Message"></textarea>
     <div class="actions">
       <button class="icon expand" type="button" aria-label="Expand editor" title="Expand editor"><svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/></svg></button>

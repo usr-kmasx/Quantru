@@ -10,7 +10,6 @@ from . import chat_tools, llama_client
 
 
 class ToolScope(NamedTuple):
-    mode: str
     activation_index: int
     details: str | None
     details_index: int
@@ -23,7 +22,8 @@ class Conversation:
         self.messages = []
         self.revision = ''
         self.turn = None
-        self.tool_scope = None
+        self.tool_scope = {}
+        self.tool_exchanges = None
         self.lock = RLock()
 
     def suffix_request(self, payload, tool_prompt):
@@ -37,31 +37,42 @@ class Conversation:
             'id':self.id, 'previous':self.revision if keep else '', 'keep':keep}}
         if request.get('tools'):
             request['quantru_scoped_tools'] = True
-        scope = self.tool_scope
+        scope = self.tool_scope.copy()
         if tool_prompt is None:
             return request, scope
 
-        activation = details = None
-        if tool_prompt.mode and request.get('tools') and request.get('tool_choice') != 'none':
-            index = next(i for i in range(len(messages)-1,-1,-1) if messages[i]['role']=='user')
-            mode = tool_prompt.mode
-            if not scope or scope.mode != mode or scope.activation_index >= keep:
+        entries = tool_prompt.entries if isinstance(tool_prompt,chat_tools.ToolSelection) else (tool_prompt,)
+        modes = {entry.mode for entry in entries if entry.mode}
+        scope = {mode: state for mode, state in scope.items() if mode in modes}
+        notes, temporary, catalog = [], [], []
+        armed = bool(request.get('tools')) and request.get('tool_choice') != 'none'
+        index = next((i for i in range(len(messages)-1,-1,-1) if messages[i]['role']=='user'),None)
+        for entry in entries:
+            if entry.notice:
+                notes.append(entry.notice)
+            if not entry.mode or index is None or not request.get('tools'):
+                continue
+            if entry.temporary:
+                temporary.append(entry.temporary)
+            if not armed:
+                continue
+            state = scope.get(entry.mode)
+            if state is None or state.activation_index >= keep:
                 request['quantru_announce_tools'] = True
-                if tool_prompt.catalog is not None and tool_prompt.catalog != request['tools']:
-                    request['quantru_activation_tools'] = tool_prompt.catalog
-                activation = tool_prompt.activation
-                scope = ToolScope(mode,index,None,index)
-            if tool_prompt.details != scope.details or scope.details_index >= keep:
-                details = tool_prompt.details
-                scope = ToolScope(mode,scope.activation_index,details,index)
-        elif tool_prompt.mode is None:
-            scope = None
-
-        note = chat_tools.request_instructions(tool_prompt.notice,activation,details)
+                catalog.extend(entry.catalog if entry.catalog is not None else request['tools'])
+                notes.append(entry.activation)
+                state = ToolScope(index,None,index)
+            if entry.details != state.details or state.details_index >= keep:
+                notes.append(entry.details)
+                state = ToolScope(state.activation_index,entry.details,index)
+            scope[entry.mode] = state
+        if catalog and catalog != request.get('tools'):
+            request['quantru_activation_tools'] = catalog
+        note = chat_tools.request_instructions(*notes)
         if note:
             request['quantru_persistent_instructions'] = note
-        if tool_prompt.temporary and request.get('tools'):
-            request['quantru_tool_instructions'] = tool_prompt.temporary
+        if temporary:
+            request['quantru_tool_instructions'] = chat_tools.request_instructions(*temporary)
         return request, scope
 
     @contextmanager

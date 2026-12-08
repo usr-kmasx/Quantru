@@ -18,7 +18,7 @@ function stopGeneration() {
 const files = document.querySelector('#files');
 const attachments = document.querySelector('.attachments');
 let selectedFiles = [];
-let htmlEditTarget = null;
+let htmlEditTarget = null, htmlToolEnabled = false;
 const htmlEditChip = document.createElement('span');
 htmlEditChip.className = 'attachment-preview';
 const htmlEditLabel = document.createElement('span');
@@ -37,6 +37,7 @@ htmlEditCancel.onclick = () => {
 };
 function setHtmlEditTarget(target) {
   htmlEditTarget = target?.block_id ? target : null;
+  htmlToolEnabled = !!htmlEditTarget;
   if (htmlEditTarget) {
     htmlEditChip.title = 'HTML from response '+target.block_id.split(':')[0];
     attachments.prepend(htmlEditChip);
@@ -89,7 +90,7 @@ function renderAttachments() {
     URL.revokeObjectURL(img.dataset.previewUrl);
   }
   attachments.replaceChildren();
-  if(htmlEditTarget)attachments.append(htmlEditChip);
+  if(htmlToolEnabled)attachments.append(htmlEditChip);
   selectedFiles.forEach((file, i) => {
     const item = document.createElement('div');
     item.className = 'attachment-preview' + (file.type.startsWith('image/') ? ' image-preview' : '');
@@ -237,7 +238,7 @@ function resizeComposer(){
   const visual=window.visualViewport;
   const viewport=mobileChatLayout?chatViewportHeight||Math.max(1,Math.floor(window.innerHeight)):Math.max(1,Math.floor(visual&&Math.abs(visual.scale-1)<.01?Math.min(window.innerHeight,visual.height):window.innerHeight));
   const limit=mobileChatLayout?Math.max(36,Math.floor(Math.min(expanded?viewport*.65:Math.min(240,viewport*.55),viewport-132))):expanded?Math.max(36,Math.floor(viewport*.65)):240;
-  const key=JSON.stringify([input.value,width,expanded,expanded?viewport:0,limit,reasoningControl.hidden,imageChip.hidden,shellChip.hidden]);
+  const key=JSON.stringify([input.value,width,expanded,expanded?viewport:0,limit,reasoningControl.hidden]);
   if(key===composerMeasureKey)return;
   // Measure the compact and multiline layouts independently of the focused
   // textarea. Status polling must never temporarily shrink the real editor.
@@ -247,7 +248,7 @@ function resizeComposer(){
   mirror.inert=true;mirror.setAttribute('aria-hidden','true');
   mirror.style.width=width+'px';
   mirror.querySelectorAll('[id]').forEach(node=>node.removeAttribute('id'));
-  mirror.querySelectorAll('input[type=file],.reasoning-menu').forEach(node=>node.remove());
+  mirror.querySelectorAll('input[type=file],.reasoning-menu,.tool-menu').forEach(node=>node.remove());
   const field=mirror.querySelector('textarea');
   field.value=input.value;field.tabIndex=-1;
   Object.assign(field.style,{height:'0px',minHeight:'0px',maxHeight:'none'});
@@ -281,105 +282,91 @@ function update() {
     send.title = busy ? 'Stop generating' : 'Send';
     send.setAttribute('aria-label', send.title);
   }
-  send.disabled = busy ? !!stopping : ((!input.value.trim() && (htmlEditTarget || !selectedFiles.length)) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active'));
+  send.disabled = busy ? !!stopping : ((!input.value.trim() && (htmlToolEnabled || !selectedFiles.length)) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active'));
   updateActions();
   historyControls();
-  updateImageHint();
-  updateShellHint();
+  updateToolMenu();
   updateReasoning();
   resizeComposer();
 }
-const imageHint=document.createElement('button');
-imageHint.type='button';imageHint.className='image-tool-hint';imageHint.hidden=true;
-imageHint.textContent='@image — Generate image';
-form.before(imageHint);
-const imageChip=document.createElement('span');
-imageChip.className='image-tool-chip';imageChip.hidden=true;
-const imageLabel=document.createElement('span');imageLabel.textContent='@image';
-const imageRemove=document.createElement('button');imageRemove.type='button';
-imageRemove.textContent='×';imageRemove.title='Disable image tool';
-imageRemove.setAttribute('aria-label','Disable image tool');
-imageChip.append(imageLabel,imageRemove);form.insertBefore(imageChip,input);
-let imageToolAvailable=false,imageToolEnabled=false;
-const imageTag=/(^|\s)@\s*image(?=\s|$)/ig;
-const imagePartial=/(?:^|\s)@(?:\s*i(?:m(?:a(?:g(?:e)?)?)?)?)?$/i;
-try{imageToolEnabled=sessionStorage.getItem('quantru.imageTool')==='1';}catch(_){}
-function setImageTool(enabled){
-  imageToolEnabled=!!enabled;
-  if(enabled){shellEnabled=false;try{sessionStorage.setItem('quantru.shellTool','0');}catch(_){}}
-  try{sessionStorage.setItem('quantru.imageTool',enabled?'1':'0');}catch(_){}
-  updateImageHint();
+const toolControl = form.querySelector('.tool-control');
+const toolToggle = toolControl.querySelector('.tool-toggle');
+const toolMenu = toolControl.querySelector('.tool-menu');
+const toolRows = [...toolMenu.querySelectorAll('input[data-tool]')];
+const previousSelections = {};
+let imageToolAvailable = false;
+for (const row of toolRows) {
+  const name = row.dataset.tool;
+  if (name === 'pencil') continue;
+  try { previousSelections[name] = sessionStorage.getItem('quantru.' + name + 'Tool') === '1'; }
+  catch (_) {}
 }
-function consumeImageTag(){
-  if(!imageToolAvailable||busy||htmlEditTarget)return;
-  const text=input.value.replace(imageTag,'$1');
-  if(text!==input.value){
-    input.value=text.replace(/^ +/,'');
-    setImageTool(true);
+function activeTools() {
+  return toolRows.filter(row => {
+    const name = row.dataset.tool;
+    if (name === 'pencil') return htmlToolEnabled;
+    return previousSelections[name] && (name !== 'image' || imageToolAvailable);
+  }).map(row => row.dataset.tool);
+}
+function closeToolMenu(focus=false) {
+  toolMenu.hidden = true;
+  toolToggle.setAttribute('aria-expanded', 'false');
+  if (focus) toolToggle.focus({preventScroll:true});
+}
+function updateToolMenu() {
+  const active = activeTools();
+  toolToggle.disabled = busy;
+  if (busy && !toolMenu.hidden) closeToolMenu();
+  toolToggle.classList.toggle('active', active.length > 0);
+  toolToggle.querySelector('.tool-indicator').hidden = active.length === 0;
+  toolToggle.title = active.length ? 'Tools (' + active.length + ' active)' : 'Tools';
+  toolToggle.setAttribute('aria-label', toolToggle.title);
+  for (const row of toolRows) {
+    const name = row.dataset.tool;
+    row.checked = active.includes(name);
+    row.disabled = busy || (name === 'image' && !imageToolAvailable) || (name === 'pencil' && !htmlEditTarget);
+    if (name === 'image') row.closest('label').title = imageToolAvailable ? '' : 'Image backend unavailable';
   }
+  toolMenu.querySelector('.pencil-note').hidden = !!htmlEditTarget;
 }
-function updateImageHint(){
-  imageChip.hidden=!imageToolEnabled||!!htmlEditTarget;
-  imageChip.title=imageToolAvailable?'':'Image backend unavailable';
-  imageRemove.disabled=busy;
-  imageHint.hidden=!imageToolAvailable||busy||imageToolEnabled||!!htmlEditTarget||!imagePartial.test(input.value);
-}
-imageRemove.onclick=()=>{setImageTool(false);input.focus();update();};
-imageHint.onclick=()=>{
-  input.value=input.value.replace(imagePartial,'').trimEnd();
-  setImageTool(true);input.focus();update();
+toolToggle.onclick = () => {
+  if (!toolMenu.hidden) { closeToolMenu(); return; }
+  toolMenu.hidden = false;
+  toolToggle.setAttribute('aria-expanded', 'true');
 };
-let imageStatusRequest=0;
-async function refreshImageTool(){
-  const request=++imageStatusRequest;
-  try{
-    const response=await fetch('/api/image/status',{cache:'no-store'});
-    if(!response.ok)return;
-    const data=await response.json();
-    if(request!==imageStatusRequest)return;
-    imageToolAvailable=!!data.available;
-    if(imageToolAvailable)consumeImageTag();
+toolMenu.onchange = event => {
+  const {tool} = event.target.dataset;
+  if (tool === 'pencil') {
+    htmlToolEnabled = !!htmlEditTarget && event.target.checked;
+    renderAttachments();
+  } else if (tool) {
+    previousSelections[tool] = event.target.checked;
+    try { sessionStorage.setItem('quantru.' + tool + 'Tool', event.target.checked ? '1' : '0'); } catch (_) {}
+  }
+  update();
+};
+document.addEventListener('pointerdown', event => {
+  if (!toolMenu.hidden && !toolControl.contains(event.target)) closeToolMenu();
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || toolMenu.hidden) return;
+  event.preventDefault();
+  closeToolMenu(toolControl.contains(document.activeElement));
+});
+let imageStatusRequest = 0;
+async function refreshImageTool() {
+  const request = ++imageStatusRequest;
+  try {
+    const response = await fetch('/api/image/status', {cache:'no-store'});
+    if (!response.ok) return;
+    const data = await response.json();
+    if (request !== imageStatusRequest) return;
+    imageToolAvailable = !!data.available;
     update();
-  }catch(_){}
+  } catch (_) {}
 }
 refreshImageTool();
-setInterval(refreshImageTool,5000);
-// Capture the selected mode when sending a message.
-const shellHint=document.createElement('button');
-shellHint.type='button';shellHint.className='image-tool-hint';shellHint.hidden=true;
-shellHint.textContent='@shell — Local terminal access';
-form.before(shellHint);
-const shellChip=document.createElement('span');shellChip.className='image-tool-chip shell-tool-chip';shellChip.hidden=true;
-const shellLabel=document.createElement('span');shellLabel.textContent='@shell';
-const shellRemove=document.createElement('button');shellRemove.type='button';shellRemove.textContent='×';
-shellRemove.title='Disable terminal access';shellRemove.setAttribute('aria-label',shellRemove.title);
-shellChip.append(shellLabel,shellRemove);form.insertBefore(shellChip,input);
-let shellEnabled=false;
-try{shellEnabled=sessionStorage.getItem('quantru.shellTool')==='1';}catch(_){}
-if(shellEnabled){imageToolEnabled=false;try{sessionStorage.setItem('quantru.imageTool','0');}catch(_){}}
-const shellTag=/(^|\s)@\s*shell(?=\s|$)/ig;
-const shellPartial=/(?:^|\s)@(?:\s*s(?:h(?:e(?:l(?:l)?)?)?)?)?$/i;
-function setShellTool(enabled){
-  shellEnabled=!!enabled;
-  try{sessionStorage.setItem('quantru.shellTool',enabled?'1':'0');}catch(_){}
-  if(enabled)setImageTool(false);
-  updateShellHint();
-}
-function consumeShellTag(){
-  if(busy||htmlEditTarget)return;
-  const text=input.value.replace(shellTag,'$1');
-  if(text!==input.value){input.value=text.replace(/^ +/,'');setShellTool(true);}
-}
-function updateShellHint(){
-  shellChip.hidden=!shellEnabled||!!htmlEditTarget;
-  shellRemove.disabled=busy;
-  shellHint.hidden=busy||shellEnabled||!!htmlEditTarget||!shellPartial.test(input.value);
-}
-shellRemove.onclick=()=>{setShellTool(false);input.focus();update();};
-shellHint.onclick=()=>{
-  input.value=input.value.replace(shellPartial,'').trimEnd();
-  setShellTool(true);input.focus();update();
-};
+setInterval(refreshImageTool, 5000);
 // Undo/redo belongs only to the unsent composer draft. Keep it independent
 // of WebKit's platform key bindings and of chat/tool state.
 const draftUndo=[],draftRedo=[];
@@ -418,7 +405,6 @@ input.addEventListener('input',e=>{
   const before=draftBefore||draftLast;
   const after=draftSnapshot();
   draftBefore=null;
-  consumeImageTag();consumeShellTag();
   // Tool activation and external text mutations keep their original behavior.
   if(input.value!==after.text||!e.isTrusted&&e.inputType===undefined){
     resetDraftUndo();update();return;
@@ -463,13 +449,7 @@ expandEditor.addEventListener('click', () => {
   update();
   input.focus({preventScroll:true});
 });
-// Accept only an unambiguous visible tool suggestion; otherwise Tab navigates.
 input.addEventListener('keydown', e => {
-  if(e.key==='Tab'&&!e.shiftKey&&!e.ctrlKey&&!e.altKey&&!e.metaKey&&!e.isComposing&&!e.defaultPrevented
-    &&input.selectionStart===input.value.length&&input.selectionEnd===input.value.length){
-    const hints=[imageHint,shellHint].filter(h=>!h.hidden&&!h.disabled);
-    if(hints.length===1){e.preventDefault();hints[0].click();return;}
-  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     if (!busy && !send.disabled) form.requestSubmit();
@@ -797,8 +777,8 @@ window.quantruRefreshReasoning=function(){
   if(!healthInFlight)health();
 };
 function incompatibleAttachments(){
-  const imageReference=!htmlEditTarget&&imageToolAvailable&&imageToolEnabled&&!shellEnabled;
-  if(reasoningCaps.vision===false&&!imageReference&&selectedFiles.some(f=>f.type.startsWith('image/')))return htmlEditTarget?'This model does not support image input. Remove the image to edit HTML.':'This model does not support image input. Remove the image or enable @image.';
+  const imageReference=activeTools().includes('image');
+  if(reasoningCaps.vision===false&&!imageReference&&selectedFiles.some(f=>f.type.startsWith('image/')))return 'This model does not support image input. Remove the image or enable Image in Tools.';
   if(reasoningCaps.audio===false&&selectedFiles.some(f=>!isDocument(f)&&!f.type.startsWith('image/')))return 'This model does not support audio input. Remove the audio attachment.';
   return '';
 }
@@ -861,12 +841,11 @@ async function health() {
 form.addEventListener('submit', async e => {
   e.preventDefault();
   if (busy) { if (e.submitter === send) stopGeneration(); return; }
-  consumeImageTag();consumeShellTag();
   const text = input.value.trim();
   const incompatibility=incompatibleAttachments();
   if(incompatibility){status.textContent=incompatibility;return;}
-  if ((!text && (htmlEditTarget || !selectedFiles.length)) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active')) return;
-  const turn = {text,files:selectedFiles.slice(),content:null,answer:'',html_edit:!!htmlEditTarget,htmlTarget:htmlEditTarget};
+  if ((!text && (htmlToolEnabled || !selectedFiles.length)) || !ready || modelSyncPending || !historyReady || historyBusy || remotePending || document.body.classList.contains('voice-active')) return;
+  const turn = {text,files:selectedFiles.slice(),content:null,answer:'',html_edit:htmlToolEnabled,htmlTarget:htmlToolEnabled ? htmlEditTarget : null};
   cancelEdit();
   turns.push(turn);
   selectedFiles = [];
@@ -882,12 +861,12 @@ async function generate(turn, addUser) {
   turn.firstMetricsAt=null;
   turn.lastMetricsPaint=null;
   turn.metricsRunning=true;
-  const allowShell=!turn.html_edit&&shellEnabled;
-  const allowImageTool=!turn.html_edit&&!allowShell&&imageToolAvailable&&imageToolEnabled;
+  const tools=activeTools().filter(name => name !== 'pencil');
+  if (turn.html_edit) tools.push('pencil');
   busy = true;
   const request = new AbortController();
   activeRequest = request;
-  activeShellId=allowShell?newChatUUID():null;
+  activeShellId=tools.includes('shell')?newChatUUID():null;
   status.textContent = modelSleeping ? 'Loading model…' : '';
   const text = turn.text;
   const pending = turn.files;
@@ -940,7 +919,7 @@ async function generate(turn, addUser) {
     request.signal.throwIfAborted();
     const r = await fetch('/v1/chat/completions',{
       method:'POST', signal:request.signal, headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({archive:{chat:chatId,seq:turn.seq},stream:true,generation_id:turn.generationId,image_tool:allowImageTool,shell_tool:allowShell,shell_request_id:activeShellId,reasoning_level:reasoningCaps.supported===false?'default':reasoningLevel,model_revision:reasoningCaps.revision})
+      body:JSON.stringify({archive:{chat:chatId,seq:turn.seq},stream:true,generation_id:turn.generationId,tool_modes:tools,shell_request_id:activeShellId,reasoning_level:reasoningCaps.supported===false?'default':reasoningLevel,model_revision:reasoningCaps.revision})
     });
     if (!r.ok) throw new Error((await r.json()).error?.message || 'Request failed');
     status.textContent = '';
@@ -966,7 +945,8 @@ async function generate(turn, addUser) {
           else if(event.type==='start')status.textContent=event.kind==='view_image'?'Viewing image…':event.kind==='view_all_images'?'Viewing images…':event.kind==='gallery_results'?'Reading gallery results…':'Running terminal command…';
           else if(event.type==='end')status.textContent='';
         }
-        if(chunk.image_status)status.textContent=chunk.image_status;
+        if(typeof chunk.image_status==='string')status.textContent=chunk.image_status;
+        if(typeof chunk.web_status==='string')status.textContent=chunk.web_status;
         if(typeof chunk.html_edit_status==='string')status.textContent=chunk.html_edit_status;
         if(typeof chunk.html_edit_version==='string')htmlEditVersion=chunk.html_edit_version;
         turn.generated_image=record.generated_image;

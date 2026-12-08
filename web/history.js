@@ -144,22 +144,22 @@ function showSavedImage(url,name){
   if(viewerURL)URL.revokeObjectURL(viewerURL);
   viewerURL=null;viewerImage.src=url;viewerImage.alt=name;if(!viewer.open)viewer.showModal();
 }
-function appendGeneratedImage(reply,chat,seq,before=null){
-  const url='/api/chats/generated-image?chat='+encodeURIComponent(chat)+'&seq='+seq;
+function appendGeneratedImage(reply,chat,seq,before=null,index=1){
+  const url='/api/chats/generated-image?chat='+encodeURIComponent(chat)+'&seq='+seq+'&index='+index;
   const image=document.createElement('img');
   image.className='generated-image';image.src=url;image.loading='lazy';
   image.alt='Generated image';image.tabIndex=0;image.setAttribute('role','button');
   image.onclick=()=>showSavedImage(url,'Generated image');
   image.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();image.click();}};
   const download=document.createElement('a');download.className='generated-download';
-  download.href=url;download.download='quantru-image.png';download.textContent='Download';
+  download.href=url;download.download=index===1?'quantru-image.png':'quantru-image-'+index+'.png';download.textContent='Download';
   const container=document.createElement('div');container.className='generated-result';
   container.append(image,download);reply.insertBefore(container,before);return container;
 }
 // Each inference round owns its own thought block.
 function appendThoughtBlock(reply,before=null,active=false,afterTool=null){
   const details=document.createElement('details');details.className='thinking';details.open=active;
-  const resumed=afterTool==='code_read'?'after reading':afterTool==='code_search'?'after searching':afterTool==='generated_image'?'about the image':'';
+  const resumed=afterTool==='code_read'?'after reading':afterTool==='code_search'||afterTool==='web_result'?'after searching':afterTool==='generated_image'?'about the image':'';
   const finishedLabel='Thought process'+(resumed?' '+resumed:'');
   const summary=document.createElement('summary');summary.textContent=active?'Thinking'+(resumed?' '+resumed:'')+'…':finishedLabel;
   const trace=document.createElement('div');trace.className='thinking-text';
@@ -393,6 +393,18 @@ function renderResponseTimeline(turn,record,pending=false){
         }
       }
       block.value=value;block.running=running;
+    }else if(item.kind==='web_result'){
+      obtain(id,item.kind,()=>{
+        const box=document.createElement('details');
+        box.className='web-step';
+        const heading=document.createElement('summary');
+        heading.textContent=[item.label,item.subject].filter(Boolean).join(' · ');
+        const excerpt=document.createElement('pre');
+        excerpt.textContent=item.text;
+        box.append(heading,excerpt);
+        reply.insertBefore(box,anchor);
+        return {box};
+      });
     }else if(item.kind==='code_read'||item.kind==='code_search'){
       obtain(id,item.kind,()=>{
         const box=document.createElement('details');
@@ -432,8 +444,10 @@ function renderResponseTimeline(turn,record,pending=false){
       }
       block.updateRecord?.(r);
       block.finish(status,r.exit_code);
+    }else if(item.kind==='image_pending'){
+      note(id,item.kind,'Reviewing generated image…');
     }else if(item.kind==='generated_image'){
-      obtain(id,item.kind,()=>({box:appendGeneratedImage(reply,chatId,turn.seq,anchor)}));
+      obtain(id,item.kind,()=>({box:appendGeneratedImage(reply,chatId,turn.seq,anchor,item.index||1)}));
     }else if(item.kind==='error'){
       if(item.html_edit){
         obtain(id,'html-edit-error',()=>{

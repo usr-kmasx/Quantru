@@ -8,6 +8,7 @@ import sys
 import urllib.request
 import urllib.error
 import json
+import threading
 import time
 from tray import Tray
 
@@ -51,6 +52,7 @@ class Quantru(Adw.Application):
         self.tray=None
         self.server_paused=False
         self.stopping=False
+        self.unload_pending=False
         self.hidden_hold=False
 
     def do_activate(self):
@@ -246,7 +248,9 @@ class Quantru(Adw.Application):
         elif self.server_paused:
             self.tray.set_running(False)
         else:
-            self.tray.set_running(web_available())
+            running=web_available()
+            self.tray.set_running(running)
+            self.tray.set_model_state('unloading' if self.unload_pending else backend_status() if running else None)
 
     def tray_toggle_window(self):
         if self.window and self.window.get_visible():
@@ -287,6 +291,37 @@ class Quantru(Adw.Application):
         self.retry.set_visible(False)
         self.stack.set_visible_child_name('waiting')
         GLib.timeout_add(200,self.poll_stopped)
+        return False
+
+    def tray_unload_model(self):
+        if self.unload_pending or self.stopping or self.poll_source or self.server_paused:return False
+        self.unload_pending=True
+        if self.tray:self.tray.set_model_state('unloading')
+        threading.Thread(target=self.request_model_unload,daemon=True).start()
+        return False
+
+    def request_model_unload(self):
+        status,error=None,None
+        request=urllib.request.Request(URL+'api/model/unload',b'{}',
+                                      {'Content-Type':'application/json','Origin':URL.rstrip('/')},method='POST')
+        try:
+            if not web_available():raise OSError('Quantru server unavailable.')
+            with urllib.request.urlopen(request,timeout=15) as response:
+                status=json.load(response).get('status')
+        except urllib.error.HTTPError as response:
+            with response:
+                try:error=json.load(response).get('error')
+                except (ValueError,OSError):pass
+            error=error or 'Could not unload the chat model.'
+        except (ValueError,OSError):
+            error='Could not unload the chat model.'
+        GLib.idle_add(self.model_unload_finished,status,error)
+
+    def model_unload_finished(self,status,error):
+        self.unload_pending=False
+        if self.tray:self.tray.set_model_state('sleeping' if status in ('unloaded','sleeping') else None)
+        if error:self.toast(error)
+        elif status=='unloaded':self.toast('Chat model unloaded.')
         return False
 
     def poll_stopped(self):

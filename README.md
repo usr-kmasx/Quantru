@@ -37,7 +37,7 @@ Chat and image models are **not included or downloaded automatically**. Bring co
 2. Open the sidebar and select **llama.cpp**.
 3. Select a local GGUF model using the folder button or enter its absolute path. Select a compatible multimodal projector if needed, then apply the settings.
 4. Start a conversation. The chat model loads on demand.
-5. For image generation, configure **stable-diffusion.cpp**, then enable the image tool with `@image`.
+5. Open the tools icon beside the message field to enable Web, Image, Shell, or Pencil. Image generation requires a configured **stable-diffusion.cpp** model.
 
 The microphone records, isolates, and transcribes speech locally into the message field. Review the text before sending it.
 
